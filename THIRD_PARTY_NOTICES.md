@@ -11,7 +11,8 @@ separate file in [LICENSES/](LICENSES); binary releases ship `LICENSE`,
 | ovg | vector renderer | `LICENSES/ovg-MIT.txt` |
 | femtovg | ovg is a port of it (used under its MIT option) | `LICENSES/femtovg-MIT.txt` |
 | nanovg | femtovg's origin: the tessellation, antialiasing and shader design ovg inherits through it | `LICENSES/nanovg-Zlib.txt` |
-| oksl | SkSL shader compiler (and o3d's ShaderMaterial compiler) | `LICENSES/oksl-MIT.txt` |
+| oksl | SkSL shader compiler (and o3d's custom material compiler) | `LICENSES/oksl-MIT.txt` |
+| oplat | the window, input, GPU (Vulkan, Metal) and sound | `LICENSES/oplat-MIT.txt` |
 | oicut | codecs and containers | `LICENSES/oicut-MIT.txt` |
 | libwebp | oicut's WebP decoder is a restructured port of libwebp's decoder and copies its tables | `LICENSES/libwebp-BSD-3-Clause.txt` |
 | libopus 1.6.1 | oicut's Opus decoder is a restructured port of it | `LICENSES/libopus-BSD-3-Clause.txt` |
@@ -21,13 +22,12 @@ separate file in [LICENSES/](LICENSES); binary releases ship `LICENSE`,
 | OpenH264 | the CABAC tables in oicut's H.264 decoder | `LICENSES/OpenH264-BSD-2-Clause.txt` |
 | Apple ALAC | oicut's Apple Lossless decoder is a restructured port of Apple's reference decoder | `LICENSES/ALAC-Apache-2.0.txt` |
 | Lua 5.4 | script runtime | `LICENSES/Lua-MIT.txt` |
-| SDL 3 | window, input, audio, GPU (bundled shared library) | `LICENSES/SDL3-Zlib.txt` |
 | oglyph | fonts and OpenType text shaping (ovg draws text through it) | `LICENSES/oglyph-MIT.txt` |
 | HarfBuzz 14.6 | oglyph's shaper (`oglyph/shape`) follows its shapers, lookup application and fallbacks, and is generated in part from its tables | `LICENSES/HarfBuzz-MIT.txt` |
 | Unicode Character Database 17.0.0 | the character properties oglyph's shaper reads, generated from its data files | `LICENSES/Unicode-3.0.txt` |
 | Box2D 3.2 | rigid-body physics (`physics{}`) | `LICENSES/Box2D-MIT.txt` |
 | Box3D | 3D rigid-body physics (`physics3d{}`) | `LICENSES/Box3D-MIT.txt` |
-| o3d | 3D layers (`view3d{}`): the scene, its software and SDL_GPU renderers, glTF import | `LICENSES/o3d-MIT.txt` |
+| o3d | 3D layers (`view3d{}`): the scene, its software and GPU renderers, glTF import | `LICENSES/o3d-MIT.txt` |
 | three.js | o3d follows its conventions and models: MeshStandardMaterial's shading, PCF shadows, equirectangular environment lighting, GLTFLoader's material and scene rules | `LICENSES/three.js-MIT.txt` |
 | ottis | text to speech with word timings (`say()`): runs Pocket TTS and the word aligner through ONNX Runtime | `LICENSES/ottis-MIT.txt` |
 | Pocket TTS (Kyutai, github.com/kyutai-labs/pocket-tts) | ottis ports its text preparation and chunking, the generation loop's end-of-speech rule and the decoder fade-in | `LICENSES/pocket-tts-MIT.txt` |

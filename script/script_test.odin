@@ -1349,16 +1349,15 @@ scene { "A", duration = 1, render = function(f)
     meshes = {
       { geometry = { type = "SphereGeometry", radius = 1 },
         material = {
-          type = "ShaderMaterial",
-          vertex_shader = "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-          fragment_shader = "uniform vec3 uColor; uniform float uAmount; uniform bool uFlag; void main() { gl_FragColor = vec4(uColor * uAmount * (uFlag ? 1.0 : 0.5), 1.0); }",
-          uniforms = { uAmount = 0.5, uColor = "#ff00aa", uFlag = true, uVec = { 1, 2, 3 } },
+          params = "vec3 uColor; float uAmount; int uFlag;",
+          surface = "vec4 surface(Surface_In s, Params p) { return vec4(p.uColor * p.uAmount * (p.uFlag == 1 ? 1.0 : 0.5), 1.0); }",
+          values = { uAmount = 0.5, uColor = "#ff00aa", uFlag = true, uVec = { 1, 2, 3 } },
           transparent = true,
           side = "double",
-          glsl3 = false,
           roughness = 0.5,
-          vertex_shder = "",
+          surfce = "",
         } },
+      { geometry = { type = "BoxGeometry" }, material = { type = "ShaderMaterial", fragment_shader = "" } },
     },
     models = {
       { src = "duck.glb", morphs = { Smile = 0.8, [1] = 0.5 }, material = { type = "MeshBasicMaterial", color = "#00ff00", side = "back", metalness = 1 } },
@@ -1377,26 +1376,29 @@ end }
 			v = node
 		}
 	}
-	testing.expect_value(t, len(v.meshes), 1)
+	testing.expect_value(t, len(v.meshes), 2)
 	testing.expect_value(t, len(v.models), 1)
-	if len(v.meshes) == 1 {
+	if len(v.meshes) == 2 {
 		m := v.meshes[0]
 		testing.expect_value(t, m.material.flags, o3d.Material_Flags{.Transparent})
 		testing.expect_value(t, m.material.side, o3d.Side.Double)
 		sh, has_sh := m.shader.?
 		testing.expect(t, has_sh)
-		testing.expect_value(t, sh.glsl3, false)
-		testing.expect_value(t, len(sh.uniforms), 4)
-		if len(sh.uniforms) == 4 {
-			testing.expect_value(t, sh.uniforms[0].name, "uAmount")
-			testing.expect_value(t, sh.uniforms[0].value[0], 0.5)
-			testing.expect_value(t, sh.uniforms[1].name, "uColor")
-			testing.expect(t, abs(sh.uniforms[1].value[0] - 1) < 1e-4 && abs(sh.uniforms[1].value[2] - o3d.srgb_to_linear(f32(0xaa) / 255)) < 1e-4)
-			testing.expect_value(t, sh.uniforms[2].name, "uFlag")
-			testing.expect_value(t, sh.uniforms[2].value[0], 1)
-			testing.expect_value(t, sh.uniforms[3].name, "uVec")
-			testing.expect_value(t, len(sh.uniforms[3].value), 3)
+		testing.expect_value(t, sh.params, "vec3 uColor; float uAmount; int uFlag;")
+		testing.expect_value(t, sh.position, "")
+		testing.expect_value(t, len(sh.values), 4)
+		if len(sh.values) == 4 {
+			testing.expect_value(t, sh.values[0].name, "uAmount")
+			testing.expect_value(t, sh.values[0].value[0], 0.5)
+			testing.expect_value(t, sh.values[1].name, "uColor")
+			testing.expect(t, abs(sh.values[1].value[0] - 1) < 1e-4 && abs(sh.values[1].value[2] - o3d.srgb_to_linear(f32(0xaa) / 255)) < 1e-4)
+			testing.expect_value(t, sh.values[2].name, "uFlag")
+			testing.expect_value(t, sh.values[2].value[0], 1)
+			testing.expect_value(t, sh.values[3].name, "uVec")
+			testing.expect_value(t, len(sh.values[3].value), 3)
 		}
+		_, old := v.meshes[1].shader.?
+		testing.expect(t, !old)
 	}
 	if len(v.models) == 1 {
 		over, has_over := v.models[0].material.?
@@ -1412,9 +1414,11 @@ end }
 	}
 	want := [?]string {
 		"video.lua:4: `material.roughness` is not used",
-		"video.lua:4: `material.vertex_shder` is not used (did you mean `vertex_shader`?)",
+		"video.lua:4: `material.surfce` is not used (did you mean `surface`?)",
 		"video.lua:4: `material.metalness` is not used",
-		"shader ShaderMaterial: uniform `uVec` is not declared",
+		`invalid material type "ShaderMaterial" (want a custom material, which has no ` + "`type` but `params`, `position`, `surface`, `textures` and `values`; ShaderMaterial is gone)",
+		"video.lua:4: `material.fragment_shader` is not used",
+		"shader material: `uVec` is not one of its params",
 		`no model "duck.glb" in the media`,
 	}
 	got := make([dynamic]string, context.temp_allocator)
@@ -1804,9 +1808,7 @@ scene { "A", duration = 0.5, render = function(f)
         to = { 1, 0.5, 0 },
         stretch = true,
         material = {
-          type = "ShaderMaterial",
-          vertex_shader = "varying vec3 vCol; void main() { vCol = instanceColor + vec3(instanceId * 0.1); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-          fragment_shader = "varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 1.0); }",
+          surface = "vec4 surface(Surface_In s, Params p) { return vec4(s.instance_color + vec3(float(s.instance_id) * 0.1), 1.0); }",
         },
         instances = {
           { from = { -0.8, -0.4, 0 }, to = { 0.8, 0.4, 0 }, color = "#00ff88" },

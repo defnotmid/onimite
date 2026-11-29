@@ -20,11 +20,9 @@ draw :: proc(s: ^State) {
 	// Everything into the frame's target, which its layers (a blur) read;
 	// nothing is drawn to the screen once it is set back.
 	vg.set_render_target(c, s.target)
-	vg.layer_stack_begin(&s.layers, c, w, h, s.target)
 	vg.clear_rect(c, 0, 0, w, h, color(s.theme.background))
 	draw_box(s, s.root, s.p.frame_dt)
 	hint_draw(s)
-	vg.layer_stack_end(&s.layers, c)
 	vg.set_render_target(c, nil)
 }
 // What a box draws itself with ovg, as RAD Debugger's custom draw: the box
@@ -113,7 +111,7 @@ draw_box :: proc(s: ^State, box: ^Box, dt: f32) {
 		if .Draw_Background_Blur in box.flags {
 			if sigma := (box.blur_size * box.opacity - 1) / 2; sigma > 0 {
 				box_path(&s.path, x - 1, y - 1, w + 2, h + 2, box.corner_radii)
-				vg.layer_backdrop_blur(&s.layers, c, &s.path, sigma)
+				vg.layer_backdrop_blur(c, &s.path, sigma)
 			}
 		}
 		if .Draw_Horizontal_Gradient in box.flags {

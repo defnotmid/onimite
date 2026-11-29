@@ -9,8 +9,6 @@ import platform "../platform"
 import render "../render"
 import ui "../ui"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
-import sdl "vendor:sdl3"
 
 // What a media row unfolds into (RAD's view rules, picked by the value's
 // type; `Visualizer`): a view, the row's (`View_Record.owner`) until it is
@@ -178,7 +176,7 @@ worker_images_retire :: proc(w: ^Render_Worker) {
 @(private)
 images_retired_release :: proc(w: ^Render_Worker) {
 	if w.mb.images_ack != w.mb.images_seq do return
-	for t in w.image_retired do render.picture_retire(w.pictures, &w.mb.retired, t)
+	for t in w.image_retired do render.picture_retire(w.pictures, t)
 	clear(&w.image_retired)
 }
 
@@ -187,9 +185,9 @@ images_retired_release :: proc(w: ^Render_Worker) {
 worker_images_release :: proc(w: ^Render_Worker) {
 	for v in w.image_views {
 		if v.image != nil && w.media != nil do om.media_image_release(w.media, v.image)
-		render.picture_retire(w.pictures, &w.mb.retired, v.picture)
+		render.picture_retire(w.pictures, v.picture)
 	}
-	for t in w.image_retired do render.picture_retire(w.pictures, &w.mb.retired, t)
+	for t in w.image_retired do render.picture_retire(w.pictures, t)
 	delete(w.image_views)
 	delete(w.image_retired)
 	delete(w.files_wanted)

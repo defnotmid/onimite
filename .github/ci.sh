@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What CI runs (.github/workflows/ci.yml), from an onimite checkout with ovg,
-# oglyph, ocurves, oksl, oicut, ottis, o3d and odawg beside it; runnable locally too:
+# oglyph, ocurves, oksl, oplat, oicut, ottis, o3d and odawg beside it; runnable locally too:
 #
 #   bash .github/ci.sh build   # build/onimite, -o:speed, version v0.0.0-ci (it can update), with oicut's native H.264 / H.265
 #   bash .github/ci.sh test    # odin test, every package that has tests, with oicut's native H.264 / H.265
@@ -12,10 +12,10 @@
 #   bash .github/ci.sh readmes # no measured loudness figures in example READMEs (they go stale)
 #   bash .github/ci.sh facts   # bench/facts.json measures the latest release; no race figures typed into READMEs
 #   bash .github/ci.sh pins    # every sibling checkout names a tag, the same one in both workflows
-#   bash .github/ci.sh retired # GPU textures and buffers go back through the table, not straight to SDL
+#   bash .github/ci.sh no-sdl  # nothing imports SDL: the window, GPU and sound are oplat's
 #
 # ONIMITE_TEST_LDFLAGS (set by .github/actions/setup-toolchain) points the
-# links at CI's SDL3; unset, the system's is used.
+# links at CI's Lua on macOS; unset, the system's is used.
 set -eo pipefail
 cd "$(dirname "$0")/.."
 
@@ -72,11 +72,10 @@ no-patents)
 	no_patents "${2:?no-patents takes the binary}"
 	;;
 test)
-	# macOS: the GPU tests in encode and onimite (view3d's GPU half) skip
-	# (SDL's Metal driver needs Cocoa, which starts only on the main thread;
-	# tests run on worker threads). Every other test is CPU-only, and none
-	# of o3d's own tests runs here (no O3D_NO_GPU needed).
-	for pkg in onimite script app encode speech; do
+	# The GPU tests in encode and onimite (view3d's GPU half) open oplat's
+	# device on a test's thread, Metal's too, and skip where none opens
+	# (hosted runners have no GPU). None of o3d's own tests runs here.
+	for pkg in onimite script app encode speech ui platform; do
 		echo "::group::odin test $pkg"
 		odin test "$pkg" -collection:deps=.. $MICROARCH $PATENTED -out:"build/test_$pkg$exe" ${ONIMITE_TEST_LDFLAGS:+"-extra-linker-flags:$ONIMITE_TEST_LDFLAGS"}
 		echo "::endgroup::"
@@ -227,15 +226,20 @@ media)
 	done < <(list)
 	exit $fail
 	;;
-retired)
-	# A release frees the object's container at once, while the UI's present
-	# may be writing to it, so what the preview's worker drives lets go through
-	# a Retired table (preview_retired_release). render/ is the UI thread's own,
-	# and SDL never moves transfer buffers, so neither needs one.
-	hits=$(grep -nE 'sdl\.ReleaseGPU(Texture|Buffer)\(' app/*.odin onimite/*.odin | grep -v '_test\.odin:' || true)
+no-sdl)
+	# The window, input, GPU and sound are oplat's (window/, gpu/, audio/),
+	# and nothing ships beside the binary: no onimite package imports SDL,
+	# nor a sibling's SDL backend (ovg/sdlgpu, o3d/sdlgpu and the like).
+	# What the commit holds, as `media` lists it (jj's list, else git's).
+	if jj root >/dev/null 2>&1; then
+		odin_files() { jj file list 'glob:"**/*.odin"'; }
+	else
+		odin_files() { git ls-files '*.odin'; }
+	fi
+	hits=$(odin_files | grep -v '^third_party/' | xargs grep -nE '"vendor:sdl[23]|deps:[a-z0-9]+/sdl[a-z]*"' || true)
 	if [ -n "$hits" ]; then
 		echo "$hits"
-		echo "a GPU texture or buffer released straight to SDL: use retire_texture or retire_buffer"
+		echo "a package imports SDL: draw, show and play through oplat"
 		exit 1
 	fi
 	;;

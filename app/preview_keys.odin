@@ -29,7 +29,6 @@ Key_Binding :: struct {
 
 @(rodata)
 PREVIEW_KEYS := [?]Key_Binding {
-	{key = .O, mods = {.Control}, kind = .File_Dialog},
 	{key = .J, mods = {.Shift}, kind = .Frame_Start},
 	{key = .J, kind = .Frame_Step, regs = {count = -1}},
 	{key = .K, kind = .Frame_Step, regs = {count = 1}},

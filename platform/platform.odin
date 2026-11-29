@@ -1,61 +1,61 @@
-// Package platform is the only place that touches SDL windowing, the GPU device,
-// events, and the clock. Ported from ../paf/platform (itself from odincade's
-// sketch_and_extrude). It exposes a native, immediate-mode-friendly surface:
-// create a window + GPU device, `tick` once per frame to pump input and advance
-// the clock, and query edge-detected keyboard/mouse state. No Raylib shapes.
+// Package platform is the only place that touches the window, the GPU
+// device, events and the clock, on oplat (window/ and gpu/). Ported from
+// ../paf/platform (itself from odincade's sketch_and_extrude). It exposes a
+// native, immediate-mode-friendly surface: open a window and its GPU
+// surface, `tick` once per frame to pump input and advance the clock, and
+// query edge-detected keyboard/mouse state. No Raylib shapes.
 package platform
 
 import "base:intrinsics"
 import "core:c"
 import "core:c/libc"
-import "core:strings"
 import "core:sync"
 import "core:thread"
-import "base:runtime"
-import sdl "vendor:sdl3"
-
+import tm "core:time"
+import gpu "deps:oplat/gpu"
+import win "deps:oplat/window"
 
 Platform :: struct {
-	window:        ^sdl.Window,
-	device:        ^sdl.GPUDevice,
-	width, height: u32, // framebuffer size in pixels
-	dpi_scale:     f32, // framebuffer pixels per UI point (display content scale)
-	pixel_density: f32, // framebuffer pixels per SDL window coordinate
-	refresh_ns:    i64, // display refresh interval in nanoseconds
-	// The presentation init chose: mailbox doesn't wait for vsync, so the
-	// caller paces its frames (as it does a window without a device, whose
-	// surface waits for nothing either).
-	present_mode:  sdl.GPUPresentMode,
-	should_close:  bool,
-	resized:       bool, // framebuffer size changed since last tick
-	had_event:     bool, // any SDL event was consumed by the current tick
-	input:         Input,
-	// SDL's system cursors, made at init, and the one set (set_cursor).
-	cursors:       [Cursor]^sdl.Cursor,
-	cursor:        Cursor,
-
-	// the native open-file dialog: one at a time; its answer arrives as a
-	// dropped file
-	dialog_open:   bool,
-	dialog_ready:  bool,
-	dialog_path:   string, // owned
+	// 0: headless (`init`'s `headless`): no window, and the frames go to a
+	// GPU surface nobody sees, or nowhere on the CPU.
+	window:         win.Window,
+	// The process's GPU device (gpu_device), nil when frames draw on the
+	// CPU, and the surface its frames present to.
+	device:         ^gpu.Device,
+	surface:        gpu.Surface,
+	surface_format: gpu.Format,
+	width, height:  u32, // framebuffer size in pixels
+	dpi_scale:      f32, // framebuffer pixels per UI point (display content scale)
+	pixel_density:  f32, // framebuffer pixels per window coordinate
+	refresh_ns:     i64, // display refresh interval in nanoseconds
+	// The presentation init chose: mailbox doesn't wait for the display, so
+	// the caller paces its frames (as it does a window without a device,
+	// whose frames wait for nothing either).
+	present_mode:   gpu.Present_Mode,
+	should_close:   bool,
+	resized:        bool, // framebuffer size changed since last tick
+	had_event:      bool, // any event was consumed by the current tick
+	input:          Input,
+	cursor:         Cursor,
+	// What idle_wait woke for, handled by the next tick's pump.
+	waited:         [dynamic]win.Event,
 
 	// clock
-	start_ns:      u64,
-	last_ns:       u64,
-	frame_time:    f32, // seconds elapsed during the previous frame
+	start_ns:       u64,
+	last_ns:        u64,
+	frame_time:     f32, // seconds elapsed during the previous frame
 	// What a frame animates by: one refresh at the rate the frames keep up
 	// with, never the time measured (RAD's frame_dt).
-	frame_dt:      f32,
-	frame_index:   u64,
-	frame_work_us: [64]u64, // the last frames' work, an idle wait left out (RAD's frame_time_us_history)
-	idle_slept:    bool, // set by idle_wait for the next tick
-	idle_start_ns: u64, // when it began to wait
+	frame_dt:       f32,
+	frame_index:    u64,
+	frame_work_us:  [64]u64, // the last frames' work, an idle wait left out (RAD's frame_time_us_history)
+	idle_slept:     bool, // set by idle_wait for the next tick
+	idle_start_ns:  u64, // when it began to wait
 }
 
-// How frames reach the screen: Auto is mailbox where the window supports it,
-// else vsync; Immediate runs unthrottled where supported, so a benchmark can
-// read frame time as GPU time.
+// How frames reach the screen: Auto is mailbox where the surface supports
+// it, else vsync; Immediate runs unthrottled where supported, so a
+// benchmark can read frame time as GPU time.
 Present :: enum u8 {
 	Auto,
 	Vsync,
@@ -74,117 +74,89 @@ Cursor :: enum u8 {
 	Up_Down,
 }
 
-// What failed to open the window (SDL's reason is the `detail` init returns).
+// What failed to open the window.
 Error :: enum u8 {
 	None,
-	Sdl_Init,
 	Window,
-	Claim_Window,
+	Surface,
 }
 
-// init opens a resizable, high-DPI window backed by an SDL_GPU device
-// (`gpu_device_create`: Vulkan, Metal, or Direct3D 12 on a hardware adapter),
-// presenting as `present` says; where no device opens, a window without one
-// (`device` nil), whose frames the caller draws on the CPU and shows
-// through its surface. On failure `detail` is SDL's reason (temp memory).
-init :: proc(p: ^Platform, title: cstring, w, h: i32, present := Present.Auto) -> (err: Error, detail: string) {
-	failed :: proc(err: Error) -> (Error, string) {
-		return err, strings.clone_from_cstring(sdl.GetError(), context.temp_allocator)
-	}
-	// Installed first, so SDL keeps them (it only takes default handlers).
+// The size a headless platform draws at, in pixels.
+HEADLESS_SIZE :: [2]u32{1280, 820}
+
+// init opens a resizable window, `w` x `h` logical pixels, and a surface
+// for it on the process's GPU device (gpu_device), presenting as `present`
+// says; where no device opens, a window whose frames the caller draws on
+// the CPU and shows as its pixels (`device` nil). `headless`: no window, as
+// a scripted drive or a capture runs, so nothing shows on the desktop: a
+// surface nobody sees on the device, or nothing at all on the CPU. On
+// failure `detail` says what failed (static).
+init :: proc(p: ^Platform, title: string, w, h: i32, present := Present.Auto, headless := false, software := false) -> (err: Error, detail: string) {
+	// SIGINT/SIGTERM close the window at the next tick.
 	libc.signal(libc.SIGINT, _on_signal)
 	libc.signal(libc.SIGTERM, _on_signal)
 	thread.create_and_start(_signal_watchdog, self_cleanup = true)
-	if !sdl.Init({.VIDEO}) {
-		return failed(.Sdl_Init)
-	}
-	p.window = sdl.CreateWindow(title, w, h, {.RESIZABLE, .HIGH_PIXEL_DENSITY})
-	if p.window == nil {
-		return failed(.Window)
-	}
-	p.input.focused = .INPUT_FOCUS in sdl.GetWindowFlags(p.window)
-	p.input.moved_ns = sdl.GetTicksNS()
-	SYSTEM_CURSORS :: [Cursor]sdl.SystemCursor{.Pointer = .DEFAULT, .Hand_Point = .POINTER, .IBar = .TEXT, .Left_Right = .EW_RESIZE, .Up_Down = .NS_RESIZE}
-	for kind, c in SYSTEM_CURSORS do p.cursors[c] = sdl.CreateSystemCursor(kind)
-	// No device: the caller draws on the CPU and shows its frames through the
-	// window's surface, which waits for nothing, so it paces them as a
-	// mailbox window's.
-	p.device = gpu_device_create(ODIN_DEBUG)
-	p.present_mode = .MAILBOX
-	if p.device != nil {
-		if !sdl.ClaimWindowForGPUDevice(p.device, p.window) {
-			return failed(.Claim_Window)
+	if !headless {
+		win, werr := win.open({title = title, app_id = "onimite", width = w, height = h, flags = {.Resizable}})
+		if werr != .None {
+			return .Window, "the window doesn't open"
 		}
-		_present_init(p, present)
+		p.window = win
+	}
+	p.input.focused = true
+	p.input.moved_ns = now_ns()
+	if !software {
+		p.device, _ = gpu_device(ODIN_DEBUG)
+	}
+	p.present_mode = .Mailbox
+	if p.device != nil {
+		mode: gpu.Present_Mode
+		switch present {
+		case .Auto, .Mailbox:
+			mode = .Mailbox
+		case .Vsync:
+			mode = .Fifo
+		case .Immediate:
+			mode = .Immediate
+		}
+		desc := gpu.Surface_Desc{present = mode, latency = 1}
+		if !headless {
+			nh := win.native_handle(p.window)
+			desc.display, desc.surface = nh.display, nh.surface
+		}
+		s, serr := gpu.surface_create(p.device, desc)
+		if serr != .None {
+			if p.window != 0 do win.close(p.window)
+			return .Surface, "the window's GPU surface doesn't open"
+		}
+		p.surface, p.surface_format, p.present_mode = s, gpu.surface_format(p.device, s), mode
 	}
 	_update_size(p)
-	_ = sdl.StartTextInput(p.window) // enable TEXT_INPUT events for line edits
-	p.start_ns = sdl.GetTicksNS()
+	p.start_ns = now_ns()
 	p.last_ns = p.start_ns
 	return .None, ""
 }
 
-// The dialog's filters must outlive the dialog, so they are static.
-FILE_DIALOG_FILTERS := [?]sdl.DialogFileFilter {
-	{"onimite scripts", "lua"},
-	{"all files", "*"},
-}
-
-// file_dialog_open shows the native open-file dialog; the file picked
-// arrives in `dropped_files` on a later tick.
-file_dialog_open :: proc(p: ^Platform) {
-	if sync.atomic_load_explicit(&p.dialog_open, .Acquire) || sync.atomic_load_explicit(&p.dialog_ready, .Acquire) {
-		return
-	}
-	sync.atomic_store_explicit(&p.dialog_open, true, .Release)
-	sdl.ShowOpenFileDialog(_file_dialog_done, p, p.window, &FILE_DIALOG_FILTERS[0], len(FILE_DIALOG_FILTERS), nil, false)
-}
-
-_file_dialog_done :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: c.int) {
-	context = runtime.default_context()
-	p := (^Platform)(userdata)
-	defer sync.atomic_store_explicit(&p.dialog_open, false, .Release)
-	if filelist == nil || filelist[0] == nil {
-		return
-	}
-	delete(p.dialog_path)
-	p.dialog_path = strings.clone_from_cstring(filelist[0])
-	sync.atomic_store_explicit(&p.dialog_ready, true, .Release)
-}
-
-// The chosen path, once (owned by the caller).
-_file_dialog_take :: proc(p: ^Platform) -> (path: string, ok: bool) {
-	if !sync.atomic_load_explicit(&p.dialog_ready, .Acquire) {
-		return "", false
-	}
-	path = p.dialog_path
-	p.dialog_path = ""
-	sync.atomic_store_explicit(&p.dialog_ready, false, .Release)
-	return path, true
-}
-
 shutdown :: proc(p: ^Platform) {
-	delete(p.dialog_path)
-	for c in p.cursors do if c != nil do sdl.DestroyCursor(c)
-	if p.device != nil && p.window != nil {
-		sdl.ReleaseWindowFromGPUDevice(p.device, p.window)
+	if p.device != nil && p.surface != 0 {
+		_ = gpu.wait(p.device, gpu.submitted(p.device))
+		gpu.surface_destroy(p.device, p.surface)
 	}
-	if p.device != nil {
-		sdl.DestroyGPUDevice(p.device)
+	if p.window != 0 {
+		win.close(p.window)
 	}
-	if p.window != nil {
-		sdl.DestroyWindow(p.window)
-	}
+	win.shutdown()
 	input_dropped_files_clear(&p.input)
 	delete(p.input.dropped_files)
 	delete(p.input.events)
-	sdl.Quit()
+	delete(p.waited)
+	p^ = {}
 }
 
 // tick advances the clock and pumps one frame of events/input. Returns false when
 // the window has been asked to close (drives `for platform.tick(&p) { ... }`).
 tick :: proc(p: ^Platform) -> bool {
-	now := sdl.GetTicksNS()
+	now := now_ns()
 	p.frame_time = f32(f64(now - p.last_ns) / 1e9)
 	work_end := p.idle_slept ? p.idle_start_ns : now
 	p.frame_work_us[p.frame_index % len(p.frame_work_us)] = (work_end - p.last_ns) / 1000
@@ -239,44 +211,54 @@ _on_signal :: proc "c" (sig: c.int) {
 @(private = "file")
 _signal_watchdog :: proc() {
 	sync.sema_wait(&_signal_sema)
-	sdl.Delay(1000)
+	tm.sleep(tm.Second)
 	libc._Exit(128 + intrinsics.atomic_load(&_signal))
+}
+
+// The clock every tick and input timestamp reads: nanoseconds since the
+// process's first reading.
+@(private = "file")
+_clock_origin: tm.Tick
+@(private = "file")
+_clock_started: bool
+
+now_ns :: proc() -> u64 {
+	if !intrinsics.atomic_load(&_clock_started) {
+		_clock_origin = tm.tick_now()
+		intrinsics.atomic_store(&_clock_started, true)
+	}
+	return u64(tm.tick_since(_clock_origin))
 }
 
 // seconds since init (analogous to a wall clock for animations).
 time :: proc(p: ^Platform) -> f64 {
-	return f64(sdl.GetTicksNS() - p.start_ns) / 1e9
+	return f64(now_ns() - p.start_ns) / 1e9
 }
 
 set_clipboard :: proc(text: string) {
-	sdl.SetClipboardText(strings.clone_to_cstring(text, context.temp_allocator))
+	_ = win.clipboard_set(text)
 }
 
 // The clipboard's text, frame-lived; empty when it holds none.
 clipboard :: proc() -> string {
-	clip := sdl.GetClipboardText()
-	if clip == nil do return ""
-	defer sdl.free(rawptr(clip))
-	return strings.clone_from_cstring(cstring(clip), context.temp_allocator)
+	text, _ := win.clipboard_get(context.temp_allocator)
+	return text
 }
 
-// set_fullscreen switches the window to the desktop's fullscreen mode and
-// back; the size change arrives as a resize on a later tick.
+// set_fullscreen switches the window to fullscreen and back; the size
+// change arrives as a resize on a later tick.
 set_fullscreen :: proc(p: ^Platform, on: bool) {
-	_ = sdl.SetWindowFullscreen(p.window, on)
+	if p.window != 0 do win.set_fullscreen(p.window, on)
 }
 
-// set_cursor_visible shows or hides the mouse cursor over the window.
-set_cursor_visible :: proc(on: bool) {
-	_ = sdl.ShowCursor() if on else sdl.HideCursor()
-}
-
-// set_cursor gives the pointer `c`'s shape over the window (one SDL
-// couldn't make leaves the shape as it was).
+// set_cursor gives the pointer `c`'s shape over the window.
 set_cursor :: proc(p: ^Platform, c: Cursor) {
 	if c == p.cursor do return
 	p.cursor = c
-	if p.cursors[c] != nil do _ = sdl.SetCursor(p.cursors[c])
+	if p.window == 0 do return
+	SHAPES :: [Cursor]win.Cursor{.Pointer = .Default, .Hand_Point = .Pointer, .IBar = .Text, .Left_Right = .Resize_EW, .Up_Down = .Resize_NS}
+	shapes := SHAPES
+	win.set_cursor(p.window, shapes[c])
 }
 
 request_close :: proc(p: ^Platform) {
@@ -284,61 +266,38 @@ request_close :: proc(p: ^Platform) {
 }
 
 // The viewer uses this only after it has proven that no visible state is
-// changing. Wait on SDL's queue instead of polling it at 125 Hz. Passing nil
-// leaves the event queued for the next tick's single owning pump, so input wakes
-// immediately without splitting event dispatch across two paths.
+// changing: it waits for the window's next event instead of polling at
+// 125 Hz. What it wakes for stays for the next tick's single owning pump,
+// so input wakes it immediately without splitting event dispatch across
+// two paths. Headless, it sleeps.
 idle_wait :: proc(p: ^Platform, milliseconds: u32 = 250) {
 	// The next tick's frame_time spans this sleep — anywhere from microseconds
 	// (an event lands immediately) to the full timeout — so mark it as not
 	// measuring frame work.
 	p.idle_slept = true
-	p.idle_start_ns = sdl.GetTicksNS()
-	_ = sdl.WaitEventTimeout(nil, c.int(milliseconds))
-}
-
-// Display refresh interval in nanoseconds for `window`'s display, or the
-// primary display when `window == nil`.
-refresh_interval_ns :: proc(window: ^sdl.Window = nil) -> i64 {
-	if .VIDEO not_in sdl.WasInit({.VIDEO}) do _ = sdl.InitSubSystem({.VIDEO})
-	display := window != nil ? sdl.GetDisplayForWindow(window) : 0
-	if display == 0 do display = sdl.GetPrimaryDisplay()
-	mode := sdl.GetCurrentDisplayMode(display)
-	if mode == nil do mode = sdl.GetDesktopDisplayMode(display)
-	rate := mode != nil && mode.refresh_rate > 0 ? f64(mode.refresh_rate) : 60.0
-	return i64(1e9 / rate)
+	p.idle_start_ns = now_ns()
+	if p.window == 0 {
+		tm.sleep(tm.Duration(milliseconds) * tm.Millisecond)
+		return
+	}
+	buf: [64]win.Event
+	got := win.wait(buf[:], i32(milliseconds))
+	append(&p.waited, ..got)
 }
 
 _update_size :: proc(p: ^Platform) {
-	pw, ph: c.int
-	sdl.GetWindowSizeInPixels(p.window, &pw, &ph)
+	if p.window == 0 {
+		p.width, p.height = HEADLESS_SIZE.x, HEADLESS_SIZE.y
+		p.pixel_density, p.dpi_scale = 1, 1
+		p.refresh_ns = 1_000_000_000 / 60
+		return
+	}
+	pw, ph := win.pixel_size(p.window)
 	p.width = u32(max(pw, 1))
 	p.height = u32(max(ph, 1))
-	p.pixel_density = sdl.GetWindowPixelDensity(p.window)
+	p.pixel_density = win.scale(p.window)
 	if p.pixel_density <= 0 do p.pixel_density = 1
-	p.dpi_scale = sdl.GetWindowDisplayScale(p.window)
-	if p.dpi_scale <= 0 do p.dpi_scale = p.pixel_density
-	p.refresh_ns = refresh_interval_ns(p.window)
-}
-
-// The swapchain's presentation, as `present` asks where the window takes it.
-_present_init :: proc(p: ^Platform, present: Present) {
-	// Mailbox presentation: never tears, and a frame that finishes after the
-	// compositor's pickup point is simply replaced by the next one; the
-	// compositor gives back a buffer a newer one replaced, so taking the next
-	// image never waits on it (with FIFO it waits for the display, forever
-	// when the display is asleep). FIFO remains where mailbox is unsupported.
-	// `present` overrides it.
-	p.present_mode = .VSYNC
-	if sdl.WindowSupportsGPUPresentMode(p.device, p.window, .MAILBOX) do p.present_mode = .MAILBOX
-	switch present {
-	case .Auto:
-	case .Immediate:
-		if sdl.WindowSupportsGPUPresentMode(p.device, p.window, .IMMEDIATE) do p.present_mode = .IMMEDIATE
-	case .Vsync:
-		p.present_mode = .VSYNC
-	case .Mailbox:
-		if sdl.WindowSupportsGPUPresentMode(p.device, p.window, .MAILBOX) do p.present_mode = .MAILBOX
-	}
-	if !sdl.SetGPUSwapchainParameters(p.device, p.window, .SDR, p.present_mode) do p.present_mode = .VSYNC
-	_ = sdl.SetGPUAllowedFramesInFlight(p.device, 2)
+	p.dpi_scale = p.pixel_density
+	hz := win.refresh_hz(p.window)
+	p.refresh_ns = i64(1e9 / f64(hz if hz > 0 else 60))
 }

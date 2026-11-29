@@ -17,6 +17,7 @@ VIDEO_YUV_SKSL :: #load("video_yuv.sksl", string)
 // The conversion program of a renderer, compiled on first use.
 @(private)
 Yuv_Program :: struct {
+	// Its module: the GPU's code and the CPU program (shader_options).
 	module:  ^oksl.Module,
 	program: vg.Program_Id,
 	cpu:     ^Shader_Cpu,
@@ -59,6 +60,12 @@ video_plane_size :: proc(f: Video_Format, width, height, i: int) -> (w, h: int) 
 // records play there.
 @(private)
 video_on_gpu :: proc(r: ^Renderer) -> bool {
+	return draws_on_gpu(r)
+}
+
+// Whether `r`'s frames draw on the GPU: it draws there, or its records
+// play there.
+draws_on_gpu :: proc "contextless" (r: ^Renderer) -> bool {
 	return r.plays_on_gpu if r.recording else !r.is_software
 }
 
@@ -123,7 +130,7 @@ video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 		if y.failed {
 			return false
 		}
-		m, _, ok := oksl.compile(VIDEO_YUV_SKSL, shader_options(r.media))
+		m, _, ok := oksl.compile(VIDEO_YUV_SKSL, shader_options())
 		y.module = m
 		if !ok {
 			y.failed = true
@@ -139,11 +146,11 @@ video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 	}
 	m := y.module
 	block := make([]u8, m.block_size, context.temp_allocator)
-	oksl.write_input(block, .Resolution, {f32(info.width), f32(info.height), 1})
+	oksl.write_input(m, block, .Resolution, {f32(info.width), f32(info.height), 1})
 	planes := r.video_images.planes[slot]
 	for i in 0 ..< 4 {
 		w, h := video_plane_size(info.format, info.width, info.height, i)
-		oksl.write_input(block, .Channel_Resolution, {f32(max(w, 1)), f32(max(h, 1)), 1}, i)
+		oksl.write_input(m, block, .Channel_Resolution, {f32(max(w, 1)), f32(max(h, 1)), 1}, i)
 	}
 	u := yuv_uniforms(info.format)
 	oksl.set_uniform(m, block, "sampling", u.sampling[:])

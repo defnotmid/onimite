@@ -435,18 +435,15 @@ Node :: struct {
 
 // The node tree of one frame. Node 0 is the root group.
 Tree :: struct {
-	nodes:      [dynamic]Node,
-	open:       [dynamic]i32,
-	arena:      mem.Allocator,
-	// Some node blends with what is under it: the frame draws into a layer.
-	uses_blend: bool,
+	nodes: [dynamic]Node,
+	open:  [dynamic]i32,
+	arena: mem.Allocator,
 }
 
 tree_reset :: proc(t: ^Tree, arena: mem.Allocator) {
 	clear(&t.nodes)
 	clear(&t.open)
 	t.arena = arena
-	t.uses_blend = false
 	append(&t.nodes, Node{kind = Group{}, first_child = NO_NODE, last_child = NO_NODE, next = NO_NODE})
 	append(&t.open, 0)
 }
@@ -503,9 +500,6 @@ group_begin :: proc(ctx: ^Context, g: Group) {
 			images[k] = strings.clone(name, t.arena)
 		}
 		g.filter_images = images
-	}
-	if g.blend != .Normal {
-		t.uses_blend = true
 	}
 	append(&t.open, tree_add(t, g))
 }

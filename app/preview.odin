@@ -16,9 +16,8 @@ import script "../script"
 import "../animation"
 import ui "../ui"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
+import vgg "deps:ovg/gpu"
 import odimg "deps:oicut/image"
-import sdl "vendor:sdl3"
 
 // The preview window, after paf: platform events and ui widgets publish
 // command rows, `dispatch` applies them, and views only read state. Playback,
@@ -142,8 +141,6 @@ Preview_State :: struct {
 	carry_through:      int,
 	blackout:           bool,
 	quit:               bool,
-	// File_Dialog asked for the open-file dialog (the loop opens it).
-	file_dialog:        bool,
 	script_path:        string,
 	media_dir:          string,
 	// Script folder and media changes, polled on its own thread.
@@ -251,7 +248,7 @@ Preview_State :: struct {
 	mailbox:            ^Mailbox,
 	worker:             ^Render_Worker,
 	audio:              ^Audio_Shared,
-	audio_stream:       ^sdl.AudioStream,
+	audio_stream:       ^Audio_Out,
 	// The controls' spectrum analyzer of the sound as it is heard
 	// (preview_spectrum.odin).
 	spectrum:           Spectrum,
@@ -489,10 +486,12 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	debug := app.debug || pv.exit_after > 0
 
 	p: platform.Platform
-	title := strings.clone_to_cstring(fmt.tprintf("onimite · %s", filepath.base(pv.script_path)), context.temp_allocator)
+	title := fmt.tprintf("onimite · %s", filepath.base(pv.script_path))
 	// Mailbox where the window takes it, else vsync (the window paces its
 	// frames: preview_pace).
-	if err, detail := platform.init(&p, title, 1280, 820, .Auto); err != nil {
+	// A drive or a capture runs with no window, so nothing shows on the
+	// desktop: its frames go to a surface nobody sees.
+	if err, detail := platform.init(&p, title, 1280, 820, .Auto, headless = drive != "" || capture != ""); err != nil {
 		return fail(app, {code = .Window, window = err, spec = detail})
 	}
 	defer platform.shutdown(&p)
@@ -500,7 +499,8 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	// the worker's are drawn on the CPU, and the window shows them through
 	// its surface.
 	if p.device == nil {
-		warn("no GPU (%s), the preview draws on the CPU", sdl.GetError())
+		_, why := platform.gpu_device()
+		warn("no GPU (%s), the preview draws on the CPU", why)
 	}
 	// What the worker draws for the window: textures, or with no device
 	// software pictures, which the window runs each frame.
@@ -508,7 +508,7 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	defer render.pictures_destroy(&pictures)
 
 	r: render.Renderer
-	render.init(&r, p.device, p.window, &pictures)
+	render.init(&r, p.device, p.surface, p.window, &pictures)
 	defer render.destroy(&r)
 	pv.renderer = &r
 	defer pv.renderer = nil
@@ -519,15 +519,15 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	defer render.font_unload(&font)
 	// One ovg canvas draws the whole frame: on the window's device, or on the
 	// CPU, on its own share of the app's pool.
-	gpu: vgsdl.SDL_Backend
+	gpu: vgg.Gpu_Backend
 	cpu: vg.Software_Backend
 	cpu_work: om.Pool_Work
 	backend: vg.Backend
 	if p.device != nil {
-		if vgsdl.init(&gpu, p.device) != nil {
+		if vgg.init(&gpu, p.device) != nil {
 			return fail(app, {code = .Window_Drawing, drawing = .Backend})
 		}
-		backend = vgsdl.backend(&gpu)
+		backend = vgg.backend(&gpu)
 	} else {
 		vg.software_backend_init(&cpu)
 		om.pool_work_init(&cpu_work, app.pool)
@@ -535,7 +535,7 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		backend = vg.software_backend(&cpu)
 	}
 	defer if p.device != nil {
-		vgsdl.destroy(&gpu)
+		vgg.destroy(&gpu)
 	} else {
 		vg.software_backend_destroy(&cpu)
 		om.pool_work_destroy(&cpu_work)
@@ -559,15 +559,12 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	if p.device == nil {
 		pv.device_name = strings.clone("software (no GPU)")
 	} else {
-		pv.device_name = strings.clone("software" if app.software else string(sdl.GetGPUDeviceDriver(p.device)))
-		props := sdl.GetGPUDeviceProperties(p.device)
-		if name := sdl.GetStringProperty(props, sdl.PROP_GPU_DEVICE_NAME_STRING, nil); name != nil && !app.software {
-			delete(pv.device_name)
-			pv.device_name = fmt.aprintf("%s (%s)", name, sdl.GetGPUDeviceDriver(p.device))
-		}
+		api := "Metal" when ODIN_OS == .Darwin else "Vulkan"
+		pv.device_name = strings.clone("software") if app.software else fmt.aprintf("%s (%s)", p.device.name, api)
 	}
 
-	// The threads: audio (our feeder, filling SDL's stream) and the render worker.
+	// The threads: audio (our feeder, filling the device's buffer) and the
+	// render worker.
 	mb := new(Mailbox)
 	mb.slot = -1
 	mb.displayed_slot = -1
@@ -587,7 +584,6 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		// The worker lets go of its GPU objects, and they go back, before the
 		// device goes.
 		worker_stop(worker)
-		preview_retired_release(p.device, mb)
 		audio_close(audio, pv.audio_stream)
 		mailbox_destroy(mb)
 		audio_shared_destroy(audio)
@@ -617,9 +613,8 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	next_ns: u64
 	last_audio_log := 0
 	fullscreen := false
-	if pv.bare {
-		platform.set_cursor_visible(false)
-	}
+	// (A bare window would hide the pointer, but oplat's window/ can't hide
+	// it yet.)
 	for platform.tick(&p) {
 		defer free_all(context.temp_allocator)
 		tick_began := time.tick_now()
@@ -673,14 +668,9 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		}
 
 		presented := time.tick_now()
-		preview_retired_release(p.device, mb)
 		preview_frame_apply(app)
 		if pv.quit {
 			break
-		}
-		if pv.file_dialog {
-			pv.file_dialog = false
-			platform.file_dialog_open(&p)
 		}
 		if pv.fullscreen != fullscreen {
 			fullscreen = pv.fullscreen
@@ -1279,8 +1269,6 @@ preview_apply :: proc(app: ^App_State, kind: Command_Kind, regs: Command_Regs) {
 		pv.blackout = !pv.blackout
 	case .Script_Open:
 		preview_switch_script(app, regs.path)
-	case .File_Dialog:
-		pv.file_dialog = true
 	case .Script_Reload:
 		// The worker reloads; the UI keeps showing the last frame meanwhile
 		// (a presentation aims again at the new timeline's stops).
@@ -2603,27 +2591,23 @@ mark_add :: proc(pv: ^Preview_State, at, to: int) {
 
 
 // The window loop's wait after a frame (`shown`: render.end_frame's). A
-// window nobody sees sleeps a while; a frame not shown, briefly (a
-// swapchain image comes back soon). A mailbox window's frames are spaced a
-// display refresh apart (as FIFO's vsync wait spaces them): it sleeps to
-// the next frame's start (`next_ns`), a refresh of the window's display
-// (the platform's, kept as the window moves displays).
+// frame not shown waits briefly (a surface image comes back soon). A mailbox
+// window's frames are spaced a display refresh apart (as FIFO's vsync wait
+// spaces them): it sleeps to the next frame's start (`next_ns`), a refresh
+// of the window's display (the platform's, kept as the window moves
+// displays).
 @(private = "file")
 preview_pace :: proc(p: ^platform.Platform, shown: bool, next_ns: ^u64) {
-	if sdl.GetWindowFlags(p.window) & {.HIDDEN, .MINIMIZED, .OCCLUDED} != {} {
-		sdl.Delay(16)
-		return
-	}
-	if p.present_mode != .MAILBOX {
+	if p.present_mode != .Mailbox {
 		if !shown {
-			sdl.Delay(2)
+			time.sleep(2 * time.Millisecond)
 		}
 		return
 	}
 	period := u64(p.refresh_ns)
-	now := sdl.GetTicksNS()
+	now := platform.now_ns()
 	if next_ns^ > now {
-		sdl.DelayPrecise(next_ns^ - now)
+		time.accurate_sleep(time.Duration(next_ns^ - now))
 		now = next_ns^
 	}
 	next_ns^ += period

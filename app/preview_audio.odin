@@ -1,15 +1,15 @@
 package onimite_app
 
-import "core:c"
 import "core:sync"
 import "core:thread"
 import "core:time"
 import om "../onimite"
 import orender "deps:odawg/render"
-import sdl "vendor:sdl3"
+import oaudio "deps:oplat/audio"
 
-// Preview sound, on a thread of ours: the feeder keeps SDL's stream filled
-// (SDL's own thread only plays what is queued; no work runs in a callback),
+// Preview sound, on a thread of ours: the feeder keeps the device's buffer
+// filled (oplat's audio/ only plays what is pushed; no work runs in a
+// callback),
 // mixing block after block from the mix (odawg's engine over the placed
 // tracks, onimite/audio_mix.odin) at the play position: no mix is made
 // ahead, and the samples are the render's. The render worker builds the
@@ -60,21 +60,24 @@ Audio_Shared :: struct {
 	state:         u32,
 	gain:          u32,
 	// The feeder's (atomics, read by the UI): the sample being heard as of
-	// its last block (handed to SDL minus what waits in the stream and the
-	// device's buffer), whether it is advancing (it stops at the end when
-	// not looping), the seek it applied last, and the samples handed to SDL
-	// so far (diagnostics).
+	// its last block (pushed to the device minus what waits to play and the
+	// device's own latency),
+	// whether it is advancing (it stops at the end when not looping), the
+	// seek it applied last, and the samples pushed so far (diagnostics).
 	heard:         i64,
 	advancing:     bool,
 	applied_gen:   u32,
 	fed:           i64,
-	// The feeder's own (under `lock`): the next sample handed to SDL, the
-	// floor set by the last seek, whether it last played, and scratch.
+	// The feeder's own (under `lock`): the next sample pushed, the floor set
+	// by the last seek, whether it last played, and scratch.
 	position:      i64,
 	seek_floor:    i64,
 	was_playing:   bool,
+	// The device took less than the last block (audio_step).
+	refused:       bool,
 	scratch:       [AUDIO_CHUNK * 2]f32,
-	// The device's own buffer (frames), the feeder's thread and its stop.
+	// The frames the feeder keeps queued (what audio_open asked the device
+	// to buffer). The feeder's thread and its stop.
 	device_frames: i64,
 	feeder:        ^thread.Thread,
 	quit:          bool,
@@ -205,12 +208,64 @@ audio_position :: proc(a: ^Audio_Shared) -> (sample: i64, playing: bool, fed: i6
 	return sync.atomic_load_explicit(&a.heard, .Relaxed), sync.atomic_load_explicit(&a.advancing, .Relaxed), fed
 }
 
-// One block of `frames` into `stream`, with `lock` held: drains the UI's
+// Where the feeder's blocks go: the default playback device's stream, or
+// (tests) `queue`, interleaved stereo in memory that a test plays from as
+// a device would.
+Audio_Out :: struct {
+	stream: oaudio.Stream,
+	queue:  ^[dynamic]f32,
+}
+
+// Frames pushed and not played yet.
+audio_out_queued :: proc(o: ^Audio_Out) -> int {
+	if o.queue != nil do return len(o.queue) / 2
+	return oaudio.queued_frames(o.stream)
+}
+
+// Frames from a pushed frame leaving the queue to the speaker: the device's
+// and the sound server's latency, read each time (it changes with the
+// output device). A test's queue plays at once.
+audio_out_latency :: proc(o: ^Audio_Out) -> int {
+	if o.queue != nil do return 0
+	return oaudio.latency_frames(o.stream)
+}
+
+// Drops what is queued, so what comes next is heard at once.
+audio_out_clear :: proc(o: ^Audio_Out) {
+	if o.queue != nil {
+		clear(o.queue)
+		return
+	}
+	oaudio.clear(o.stream)
+}
+
+// Pushes `samples` and returns the frames taken. A device that takes fewer
+// (its buffer full for now) is waited on, a block's time at most, for room
+// for the rest (audio/'s back-pressure).
+audio_out_push :: proc(o: ^Audio_Out, samples: []f32) -> int {
+	if o.queue != nil {
+		append(o.queue, ..samples)
+		return len(samples) / 2
+	}
+	taken := 0
+	for taken * 2 < len(samples) {
+		n, err := oaudio.push(o.stream, samples[taken * 2:])
+		taken += n
+		if err != .None || (n == 0 && !oaudio.wait(o.stream, AUDIO_BUFFER_MS)) {
+			break
+		}
+	}
+	return taken
+}
+
+// One block of `frames` into `out`, with `lock` held: drains the UI's
 // rows, then streams the mix at the play position, analysed before the
 // volume. Silence while paused or muted; muted playback still advances, and
 // is still mixed and analysed (the analyzer shows it). A seek, or playing
-// stopping, drops what is still queued, so it is heard at once.
-audio_step :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, frames: int) {
+// stopping, drops what is still queued, so it is heard at once. Frames the
+// device doesn't take after a wait are mixed again next time, from where it
+// stopped (`refused` asks the feeder to wait a moment).
+audio_step :: proc(a: ^Audio_Shared, out: ^Audio_Out, frames: int) {
 	gen := sync.atomic_load_explicit(&a.seek_gen, .Acquire)
 	state := transmute(bit_set[Audio_State;u32])sync.atomic_load_explicit(&a.state, .Acquire)
 	gain := transmute(f32)sync.atomic_load_explicit(&a.gain, .Relaxed)
@@ -220,14 +275,15 @@ audio_step :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, frames: int) {
 		to := sync.atomic_load_explicit(&a.seek_to, .Relaxed)
 		a.position = clamp(to, 0, a.total - 1) if a.total > 0 else max(to, 0)
 		a.seek_floor = a.position
-		sdl.ClearAudioStream(stream)
+		audio_out_clear(out)
 	} else if a.was_playing && !playing {
-		sdl.ClearAudioStream(stream)
+		audio_out_clear(out)
 	}
 	frames := frames
 	for frames > 0 {
 		n := min(frames, AUDIO_CHUNK)
 		buf := a.scratch[:n * 2]
+		from := a.position
 		for &x in buf {
 			x = 0
 		}
@@ -254,14 +310,23 @@ audio_step :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, frames: int) {
 			a.position += i64(run)
 			k += run
 		}
-		sdl.PutAudioStreamData(stream, raw_data(buf), c.int(n * 2 * size_of(f32)))
-		sync.atomic_add_explicit(&a.fed, i64(n), .Relaxed)
+		taken := audio_out_push(out, buf)
+		sync.atomic_add_explicit(&a.fed, i64(taken), .Relaxed)
+		if taken < n {
+			// Back to the first frame it didn't take (on from the start
+			// when the block looped past the end).
+			if a.position != from {
+				a.position = from + i64(taken)
+				if a.total > 0 && a.position >= a.total do a.position -= a.total
+			}
+			a.refused = true
+			break
+		}
 		frames -= n
 	}
 	heard := a.position
 	if playing {
-		queued := i64(sdl.GetAudioStreamQueued(stream)) / (2 * size_of(f32))
-		heard = max(a.position - queued - a.device_frames, a.seek_floor, 0)
+		heard = max(a.position - i64(audio_out_queued(out) + audio_out_latency(out)), a.seek_floor, 0)
 	}
 	a.was_playing = playing
 	sync.atomic_store_explicit(&a.heard, heard, .Relaxed)
@@ -269,22 +334,23 @@ audio_step :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, frames: int) {
 	sync.atomic_store_explicit(&a.applied_gen, gen, .Release)
 }
 
-// The feeder's thread: keeps the device's buffer and half a block more
-// queued (what the device takes at once, and the margin it has to wake
-// and mix again before the next take), mixing whenever less is, else
-// sleeping until about half the margin has played. Its temp memory is its
-// own, freed after each block.
+// The feeder's thread: keeps the device's buffer full, mixing whenever a
+// block's room is free (at most AUDIO_CHUNK at a time), else sleeping until
+// about half of it has played. Its temp memory is its own, freed after each
+// block.
 @(private)
-audio_feed :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream) {
-	FRAME :: 2 * size_of(f32)
-	target := int(a.device_frames) + AUDIO_CHUNK / 2
+audio_feed :: proc(a: ^Audio_Shared, out: ^Audio_Out) {
+	target := int(a.device_frames)
 	for !sync.atomic_load(&a.quit) {
-		queued := int(sdl.GetAudioStreamQueued(stream)) / FRAME
+		queued := audio_out_queued(out)
 		if queued < target {
 			sync.mutex_lock(&a.lock)
-			audio_step(a, stream, min(target - queued, AUDIO_CHUNK))
+			audio_step(a, out, min(target - queued, AUDIO_CHUNK))
+			refused := a.refused
+			a.refused = false
 			sync.mutex_unlock(&a.lock)
 			free_all(context.temp_allocator)
+			if refused do time.sleep(time.Millisecond)
 			continue
 		}
 		ahead := time.Duration(i64(queued - target / 2) * i64(time.Second) / om.MIX_RATE)
@@ -292,38 +358,36 @@ audio_feed :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream) {
 	}
 }
 
+// The device's buffer the feeder asks for: what it keeps queued, so what
+// is heard runs this far behind what is mixed.
+AUDIO_BUFFER_MS :: 50
+
 // Opens the default playback device and starts the feeder; nil when there
 // is no audio device (the preview then runs on its own clock).
-audio_open :: proc(a: ^Audio_Shared) -> ^sdl.AudioStream {
-	if !sdl.InitSubSystem({.AUDIO}) {
+audio_open :: proc(a: ^Audio_Shared) -> ^Audio_Out {
+	stream, err := oaudio.open({sample_rate = om.MIX_RATE, channels = 2, buffer_ms = AUDIO_BUFFER_MS})
+	if err != .None {
 		return nil
 	}
-	spec := sdl.AudioSpec{format = .F32, channels = 2, freq = om.MIX_RATE}
-	stream := sdl.OpenAudioDeviceStream(sdl.AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nil, nil)
-	if stream == nil {
-		return nil
-	}
-	spec_out: sdl.AudioSpec
-	frames: c.int
-	if sdl.GetAudioDeviceFormat(sdl.GetAudioStreamDevice(stream), &spec_out, &frames) {
-		a.device_frames = i64(frames) * om.MIX_RATE / i64(max(spec_out.freq, 1))
-	}
+	out := new(Audio_Out)
+	out.stream = stream
+	a.device_frames = i64(AUDIO_BUFFER_MS) * om.MIX_RATE / 1000
 	audio_analyzer_init(a)
-	// high, as SDL's own audio thread is: a late block is a gap heard
-	a.feeder = thread.create_and_start_with_poly_data2(a, stream, audio_feed, priority = .High)
-	sdl.ResumeAudioStreamDevice(stream)
-	return stream
+	// high, as the device's own thread is: a late block is a gap heard
+	a.feeder = thread.create_and_start_with_poly_data2(a, out, audio_feed, priority = .High)
+	return out
 }
 
 // Stops the feeder, then the device.
-audio_close :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream) {
+audio_close :: proc(a: ^Audio_Shared, out: ^Audio_Out) {
 	if a.feeder != nil {
 		sync.atomic_store(&a.quit, true)
 		thread.join(a.feeder)
 		thread.destroy(a.feeder)
 		a.feeder = nil
 	}
-	if stream != nil {
-		sdl.DestroyAudioStream(stream)
+	if out != nil {
+		if out.stream != 0 do oaudio.close(out.stream)
+		free(out)
 	}
 }

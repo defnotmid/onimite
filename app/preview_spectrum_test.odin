@@ -5,7 +5,6 @@ import "core:sync"
 import "core:testing"
 import om "../onimite"
 import orender "deps:odawg/render"
-import sdl "vendor:sdl3"
 
 // The time growing moves no button and not the analyzer: only the space
 // between them gives way.
@@ -46,11 +45,9 @@ test_controls_hold_still_as_the_time_changes :: proc(t: ^testing.T) {
 @(test)
 test_analyzer_follows_the_mix :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	spec := sdl.AudioSpec{format = .F32, channels = 2, freq = om.MIX_RATE}
-	stream := sdl.CreateAudioStream(&spec, &spec)
-	testing.expect(t, stream != nil)
-	if stream == nil do return
-	defer sdl.DestroyAudioStream(stream)
+	queue: [dynamic]f32
+	defer delete(queue)
+	stream := &Audio_Out{queue = &queue}
 	a: Audio_Shared
 	audio_analyzer_init(&a)
 	defer audio_shared_destroy(&a)
@@ -70,11 +67,13 @@ test_analyzer_follows_the_mix :: proc(t: ^testing.T) {
 	BLOCK :: 2048
 	out := make([]f32, BLOCK * 2)
 	defer delete(out)
-	step :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, out: []f32) -> (silent: bool) {
+	step :: proc(a: ^Audio_Shared, stream: ^Audio_Out, out: []f32) -> (silent: bool) {
 		audio_step(a, stream, len(out) / 2)
-		got := sdl.GetAudioStreamData(stream, raw_data(out), i32(len(out) * size_of(f32)))
+		n := min(len(out), len(stream.queue))
+		copy(out, stream.queue[:n])
+		clear(stream.queue)
 		silent = true
-		for x in out[:int(max(got, 0)) / size_of(f32)] do silent &&= x == 0
+		for x in out[:n] do silent &&= x == 0
 		return
 	}
 	loudest :: proc(row: []f32) -> f32 {

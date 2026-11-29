@@ -3,8 +3,7 @@ package render
 import "base:runtime"
 import "core:sync"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
-import sdl "vendor:sdl3"
+import gpu "deps:oplat/gpu"
 
 // A picture a thread other than the window's draws for the window to show
 // (the preview's video frames, thumbnails, band strips and media images): a
@@ -12,11 +11,11 @@ import sdl "vendor:sdl3"
 // on its software canvas. Other threads make, write and let go of either
 // through the window's `Pictures`. A software picture's rows wait in its
 // queue until the window's thread runs them before it draws
-// (pictures_run), as SDL's queue runs a texture's uploads before the frames
-// that draw it; so a thread writes a picture the same way on both, and only
-// the window's thread touches a software picture's pixels.
+// (pictures_run), as a texture's upload is submitted before the frames that
+// draw it; so a thread writes a picture the same way on both, and only the
+// window's thread touches a software picture's pixels.
 Picture :: struct {
-	texture: ^sdl.GPUTexture,
+	texture: gpu.Texture,
 	// A software picture: 1 + its row in the window's images (0: none).
 	key:     u32,
 	size:    [2]u32,
@@ -41,9 +40,13 @@ Picture_Op :: struct {
 // The window's pictures: textures on its GPU device (`device`), or software
 // pictures, whose rows other threads queue and the window's thread runs.
 Pictures :: struct {
-	device:    ^sdl.GPUDevice,
-	// Queued by other threads, under `mutex`, with the keys given back.
+	device:    ^gpu.Device,
+	// Queued by other threads, under `mutex`, with the keys given back, the
+	// uploads into textures and the textures let go of.
 	mutex:     sync.Mutex,
+	uploads:   [PICTURE_UPLOADS]Picture_Upload,
+	upload:    int, // the next one taken
+	retired:   [dynamic]Picture_Retired,
 	ops:       [dynamic]Picture_Op,
 	bytes:     [dynamic]u8,
 	free_keys: [dynamic]u32,
@@ -57,7 +60,37 @@ Pictures :: struct {
 	freeing:   [dynamic]u32,
 }
 
+// A texture upload's recorder and staging memory, taken in turn: one is
+// free again once its last submit is done.
+@(private)
+Picture_Upload :: struct {
+	recorder: gpu.Recorder,
+	ready:    bool,
+	slab:     gpu.Slab,
+	size:     int,
+	point:    gpu.Timeline,
+}
+
+PICTURE_UPLOADS :: 3
+
+// A texture let go of, destroyed once the device's newest submit when it
+// was let go of is done (the window's frames may still sample it).
+@(private)
+Picture_Retired :: struct {
+	texture: gpu.Texture,
+	after:   gpu.Timeline,
+}
+
 pictures_destroy :: proc(ps: ^Pictures) {
+	if d := ps.device; d != nil {
+		_ = gpu.wait(d, gpu.submitted(d))
+		for r in ps.retired do gpu.texture_destroy(d, r.texture)
+		for &u in ps.uploads {
+			if u.slab != 0 do gpu.slab_destroy(d, u.slab)
+			if u.ready do gpu.recorder_destroy(&u.recorder)
+		}
+	}
+	delete(ps.retired)
 	delete(ps.ops)
 	delete(ps.bytes)
 	delete(ps.free_keys)
@@ -72,10 +105,10 @@ pictures_destroy :: proc(ps: ^Pictures) {
 // window draws it. Zero when the device has no texture to give.
 picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false) -> Picture {
 	if ps.device != nil {
-		usage := sdl.GPUTextureUsageFlags{.SAMPLER}
-		if target do usage += {.COLOR_TARGET}
-		texture := sdl.CreateGPUTexture(ps.device, {type = .D2, format = .R8G8B8A8_UNORM, usage = usage, width = size.x, height = size.y, layer_count_or_depth = 1, num_levels = 1, sample_count = ._1})
-		return {texture = texture, size = size} if texture != nil else {}
+		usage := gpu.Texture_Usage{.Sampled}
+		if target do usage += {.Color_Target}
+		texture, err := gpu.texture_create(ps.device, {width = size.x, height = size.y, format = .RGBA8_Unorm, usage = usage})
+		return {texture = texture, size = size} if err == .None else {}
 	}
 	sync.guard(&ps.mutex)
 	key: u32
@@ -98,33 +131,33 @@ picture_write :: proc(ps: ^Pictures, p: Picture, pixels: []u8, rect: [4]u32, wai
 	if n == 0 || len(pixels) < n {
 		return
 	}
-	if p.texture != nil {
-		tb := sdl.CreateGPUTransferBuffer(ps.device, {usage = .UPLOAD, size = u32(n)})
-		if tb == nil {
-			return
+	if p.texture != 0 {
+		d := ps.device
+		sync.guard(&ps.mutex)
+		// The upload taken in turn, free once its last submit is done.
+		u := &ps.uploads[ps.upload]
+		ps.upload = (ps.upload + 1) % PICTURE_UPLOADS
+		if !u.ready {
+			if gpu.recorder_init(d, &u.recorder) != .None do return
+			u.ready = true
 		}
-		// (SDL frees it once the upload has run.)
-		defer sdl.ReleaseGPUTransferBuffer(ps.device, tb)
-		dst := sdl.MapGPUTransferBuffer(ps.device, tb, false)
-		if dst == nil {
-			return
+		_ = gpu.wait(d, u.point)
+		if u.size < n {
+			if u.slab != 0 do gpu.slab_destroy(d, u.slab)
+			slab, err := gpu.slab_create(d, .Cpu_Write, max(n, 2 * u.size))
+			if err != .None {
+				u.slab, u.size = 0, 0
+				return
+			}
+			u.slab, u.size = slab, max(n, 2 * u.size)
 		}
-		runtime.mem_copy_non_overlapping(dst, raw_data(pixels), n)
-		sdl.UnmapGPUTransferBuffer(ps.device, tb)
-		cb := sdl.AcquireGPUCommandBuffer(ps.device)
-		pass := sdl.BeginGPUCopyPass(cb)
-		sdl.UploadToGPUTexture(pass, {transfer_buffer = tb, pixels_per_row = rect[2], rows_per_layer = rect[3]}, {texture = p.texture, x = rect[0], y = rect[1], w = rect[2], h = rect[3], d = 1}, false)
-		sdl.EndGPUCopyPass(pass)
-		if !wait {
-			_ = sdl.SubmitGPUCommandBuffer(cb)
-			return
-		}
-		fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cb)
-		if fence != nil {
-			fences := [1]^sdl.GPUFence{fence}
-			_ = sdl.WaitForGPUFences(ps.device, true, &fences[0], 1)
-			sdl.ReleaseGPUFence(ps.device, fence)
-		}
+		runtime.mem_copy_non_overlapping(raw_data(gpu.slab_cpu(d, u.slab)), raw_data(pixels), n)
+		gpu.begin(&u.recorder)
+		gpu.copy_buffer_to_texture(&u.recorder, gpu.slab_gpu(d, u.slab), p.texture, {x = rect[0], y = rect[1], width = rect[2], height = rect[3]})
+		// Before the window's frames that sample it.
+		gpu.barrier(&u.recorder, {.Copy}, {.Fragment, .Copy, .Compute})
+		u.point = gpu.submit(&u.recorder)
+		if wait do _ = gpu.wait(d, u.point)
 		return
 	}
 	if p.key == 0 {
@@ -136,13 +169,14 @@ picture_write :: proc(ps: ^Pictures, p: Picture, pixels: []u8, rect: [4]u32, wai
 	append(&ps.ops, Picture_Op{key = p.key, kind = .Write, rect = rect, bytes = start})
 }
 
-// Lets go of `p`, for any thread: a texture retires to `retired` (released
-// by the window's thread after its present, vgsdl.retired_release); a
-// software picture's image goes once the window has shown the frame that
+// Lets go of `p`, for any thread: a texture is destroyed by the window's
+// thread once the work that may sample it is done (pictures_after_frame);
+// a software picture's image goes once the window has shown the frame that
 // runs this.
-picture_retire :: proc(ps: ^Pictures, retired: ^vgsdl.Retired, p: Picture) {
-	if p.texture != nil {
-		vgsdl.retire_texture(ps.device, retired, p.texture)
+picture_retire :: proc(ps: ^Pictures, p: Picture) {
+	if p.texture != 0 {
+		sync.guard(&ps.mutex)
+		append(&ps.retired, Picture_Retired{p.texture, gpu.submitted(ps.device)})
 		return
 	}
 	if p.key == 0 {
@@ -180,9 +214,23 @@ pictures_run :: proc(ps: ^Pictures, c: ^vg.Canvas) {
 	clear(&ps.run_bytes)
 }
 
-// The window's thread, once the frame is shown: the images of the software
-// pictures let go of go, and their keys back to the other threads.
+// The window's thread, once the frame is shown: the textures let go of
+// whose work is done, and the images of the software pictures let go of,
+// go, and their keys back to the other threads.
 pictures_after_frame :: proc(ps: ^Pictures, c: ^vg.Canvas) {
+	if d := ps.device; d != nil {
+		sync.guard(&ps.mutex)
+		kept := 0
+		for r in ps.retired {
+			if gpu.done(d, r.after) {
+				gpu.texture_destroy(d, r.texture)
+			} else {
+				ps.retired[kept] = r
+				kept += 1
+			}
+		}
+		resize(&ps.retired, kept)
+	}
 	if len(ps.freeing) == 0 {
 		return
 	}

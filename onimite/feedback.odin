@@ -462,7 +462,6 @@ draw_sim :: proc(r: ^Renderer) {
 	c := &r.canvas
 	vg.set_size(c, r.width, r.height)
 	vg.reset(c)
-	vg.layer_stack_begin(&r.layers, c, r.width, r.height)
 	for node in r.ctx.tree.nodes {
 		n, is_shader := node.kind.(Shader)
 		if !is_shader || lib.feedback[n.program] == {} {
@@ -474,7 +473,6 @@ draw_sim :: proc(r: ^Renderer) {
 			}
 		}
 	}
-	vg.layer_stack_end(&r.layers, c)
 }
 
 // ---- checkpoints ------------------------------------------------------------------
@@ -593,7 +591,7 @@ checkpoint_restore :: proc(r: ^Renderer, c: int, passes: Pass_Set) -> bool {
 feedback_copy :: proc(r: ^Renderer, dst, src: vg.Image_Id, w, h: u32) -> bool {
 	fb := &r.shader_state.feedback
 	if fb.copy == nil {
-		m, _, ok := oksl.compile(COPY_SKSL, shader_options(r.media))
+		m, _, ok := oksl.compile(COPY_SKSL, shader_options())
 		fb.copy = m
 		if !ok {
 			return false

@@ -12,9 +12,8 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "deps:o3d"
-import o3d_gpu "deps:o3d/sdlgpu"
-import vgsdl "deps:ovg/sdlgpu"
-import sdl "vendor:sdl3"
+import vggpu "deps:ovg/gpu"
+import gpu "deps:oplat/gpu"
 
 // A lit red box and an unlit green sphere over a shadow-receiving floor,
 // the camera on +Z: the box fills the middle of the frame.
@@ -78,30 +77,22 @@ test_view3d_layer :: proc(t: ^testing.T) {
 	testing.expect(t, green, "the basic sphere is unlit green")
 	cpu := strings.clone(string(px), context.temp_allocator)
 
-	sync.guard(&sdl_lock)
-	if !sdl.Init({.VIDEO}) {
-		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
-		if !sdl.Init({.VIDEO}) {
-			log.info("no SDL video: GPU skipped")
-			return
-		}
-	}
-	defer sdl.Quit()
-	device := sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil)
-	if device == nil {
-		log.infof("no SDL_GPU device (%s): GPU skipped", sdl.GetError())
+	sync.guard(&gpu_test_lock)
+	device: gpu.Device
+	if err := gpu.device_init(&device, {}); err != .None {
+		log.infof("no GPU device (%v): GPU skipped", err)
 		return
 	}
-	defer sdl.DestroyGPUDevice(device)
-	backend: vgsdl.SDL_Backend
-	if !testing.expect(t, vgsdl.init(&backend, device) == nil) {
+	defer gpu.device_destroy(&device)
+	backend: vggpu.Gpu_Backend
+	if !testing.expect(t, vggpu.init(&backend, &device) == nil) {
 		return
 	}
-	defer vgsdl.destroy(&backend)
-	gpu3d := View3d_Gpu{device = device}
+	defer vggpu.destroy(&backend)
+	gpu3d := View3d_Gpu{device = &device}
 	defer view3d_gpu_destroy(&gpu3d)
 	g: Renderer
-	testing.expect_value(t, renderer_init(&g, &v, &media, 1, vgsdl.backend(&backend)), Error.None)
+	testing.expect_value(t, renderer_init(&g, &v, &media, 1, vggpu.backend(&backend)), Error.None)
 	defer renderer_destroy(&g)
 	g.gpu3d = &gpu3d
 	gpx := render_frame(&g, 0)
@@ -402,28 +393,27 @@ test_gltf :: proc() -> string {
 }
 
 @(private = "file")
-sdl_lock: sync.Mutex
+gpu_test_lock: sync.Mutex
 
 @(private = "file")
-SHADER_VERT :: `varying vec2 vUv;
-uniform float uShift;
-void main() {
-  vUv = uv;
-  vec3 p = position + vec3(uShift, 0.0, 0.0);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+SHADER_PARAMS :: `float uShift; vec3 uColor;`
+
+@(private = "file")
+SHADER_POSITION :: `Vertex_Out position(Vertex_In v, Params p) {
+  Vertex_Out o = vertex_out(v);
+  o.position = v.position + vec3(p.uShift, 0.0, 0.0);
+  return o;
 }`
 
 @(private = "file")
-SHADER_FRAG :: `varying vec2 vUv;
-uniform vec3 uColor;
-void main() {
-  gl_FragColor = vec4(uColor * (0.5 + 0.5 * vUv.x), 1.0);
+SHADER_SURFACE :: `vec4 surface(Surface_In s, Params p) {
+  return vec4(p.uColor * (0.5 + 0.5 * s.uv.x), 1.0);
 }`
 
-// ShaderMaterial on a mesh and a material override on a glTF model: rendered
-// on the CPU and on the GPU (within 40 dB), compiled once across frames, and
-// reporting compile errors, undeclared uniforms and unset uniforms while
-// skipping failed draws.
+// A custom material on a mesh and a material override on a glTF model:
+// rendered on the CPU and on the GPU (within 40 dB), compiled once across
+// frames, and reporting compile errors (at their section's line), values
+// its params lack and params given no value, while skipping failed draws.
 @(test)
 test_view3d_shader_material :: proc(t: ^testing.T) {
 	dir, derr := os.make_directory_temp("", "onimite_view3d_shader_*", context.temp_allocator)
@@ -451,9 +441,10 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 				rotation = {0.2, 0.4, 0},
 				scale    = {1, 1, 1},
 				shader   = Shader_Material{
-					vertex_shader   = SHADER_VERT,
-					fragment_shader = SHADER_FRAG,
-					uniforms        = {{name = "uShift", value = {0}}, {name = "uColor", value = {0, 0.5, 1}}},
+					params   = SHADER_PARAMS,
+					position = SHADER_POSITION,
+					surface  = SHADER_SURFACE,
+					values   = {{name = "uShift", value = {0}}, {name = "uColor", value = {0, 0.5, 1}}},
 				},
 			}},
 			models = {{
@@ -477,7 +468,7 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 	defer renderer_destroy(&r)
 	px := render_frame(&r, 0)
 	testing.expectf(t, len(r.ctx.diagnostics) == 0, "diagnostics: %v", r.ctx.diagnostics[:])
-	// The ShaderMaterial box on the left is blue, the overridden glTF
+	// The custom material's box on the left is blue, the overridden glTF
 	// triangle on the right is unlit green (its glTF material was red).
 	left := pixel(px, 80, 28, 24)
 	right := pixel(px, 80, 52, 24)
@@ -489,18 +480,18 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(media.view3d.shaders.list), 1)
 
 	{
-		sync.guard(&sdl_lock)
-		if sdl.Init({.VIDEO}) || (sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen") && sdl.Init({.VIDEO})) {
-			defer sdl.Quit()
-			if device := sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil); device != nil {
-				defer sdl.DestroyGPUDevice(device)
-				backend: vgsdl.SDL_Backend
-				if testing.expect(t, vgsdl.init(&backend, device) == nil) {
-					defer vgsdl.destroy(&backend)
-					gpu3d := View3d_Gpu{device = device}
+		sync.guard(&gpu_test_lock)
+		device: gpu.Device
+		if gpu.device_init(&device, {}) == .None {
+			defer gpu.device_destroy(&device)
+			{
+				backend: vggpu.Gpu_Backend
+				if testing.expect(t, vggpu.init(&backend, &device) == nil) {
+					defer vggpu.destroy(&backend)
+					gpu3d := View3d_Gpu{device = &device}
 					defer view3d_gpu_destroy(&gpu3d)
 					g: Renderer
-					testing.expect_value(t, renderer_init(&g, &v, &media, 1, vgsdl.backend(&backend)), Error.None)
+					testing.expect_value(t, renderer_init(&g, &v, &media, 1, vggpu.backend(&backend)), Error.None)
 					defer renderer_destroy(&g)
 					g.gpu3d = &gpu3d
 					gpx := render_frame(&g, 0)
@@ -512,15 +503,15 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 					}
 					mse := sum / f64(len(gpx))
 					psnr := 10 * math.log10(255 * 255 / max(mse, 1e-9))
-					log.infof("ShaderMaterial GPU vs CPU: %.1f dB", psnr)
-					testing.expectf(t, psnr > 40, "ShaderMaterial GPU vs CPU: %.1f dB", psnr)
+					log.infof("custom material GPU vs CPU: %.1f dB", psnr)
+					testing.expectf(t, psnr > 40, "custom material GPU vs CPU: %.1f dB", psnr)
 				}
 			}
 		}
 	}
 
-	// Diagnostics: a broken shader reports its stage:line:col and skips its
-	// draw; undeclared and unset uniforms warn.
+	// Diagnostics: a broken shader reports its section:line:col and skips
+	// its draw; a value its params lack and a param with no value warn.
 	render_problems :: proc(f: Frame, ctx: ^Context) {
 		view3d(ctx, f, {
 			w = 80, h = 48,
@@ -530,17 +521,17 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 					geometry = {.Box, {2, 2, 2, 1, 1, 1, 0}},
 					scale    = {1, 1, 1},
 					shader   = Shader_Material{
-						vertex_shader   = SHADER_VERT,
-						fragment_shader = "void main() {\n  gl_FragColor = nope;\n}",
+						surface = "vec4 surface(Surface_In s, Params p) {\n  return nope;\n}",
 					},
 				},
 				{
 					geometry = {.Sphere, {0.5, 8, 6, 0, 2 * math.PI, 0, math.PI}},
 					scale    = {1, 1, 1},
 					shader   = Shader_Material{
-						vertex_shader   = SHADER_VERT,
-						fragment_shader = SHADER_FRAG,
-						uniforms        = {{name = "uColor", value = {1, 0, 0}}, {name = "uExtra", value = {1}}},
+						params   = SHADER_PARAMS,
+						position = SHADER_POSITION,
+						surface  = SHADER_SURFACE,
+						values   = {{name = "uColor", value = {1, 0, 0}}, {name = "uExtra", value = {1}}},
 					},
 				},
 			},
@@ -552,13 +543,13 @@ test_view3d_shader_material :: proc(t: ^testing.T) {
 	compile_err, undeclared, unset := false, false, false
 	for d in r.ctx.diagnostics {
 		msg := diagnostic_message(d, context.temp_allocator)
-		if d.code == .Shader_Compile && strings.has_prefix(msg, "shader Fragment:2:") {
+		if d.code == .Shader_Compile && strings.has_prefix(msg, "shader surface:2:") {
 			compile_err = true
 		}
-		if d.code == .Shader_Undeclared_Uniform && msg == "shader ShaderMaterial: uniform `uExtra` is not declared" {
+		if d.code == .Shader_Undeclared_Param && msg == "shader material: `uExtra` is not one of its params" {
 			undeclared = true
 		}
-		if d.code == .Shader_Unset_Uniform && msg == "shader ShaderMaterial: uniform `uShift` is not set" {
+		if d.code == .Shader_Unset_Param && msg == "shader material: param `uShift` has no value (0)" {
 			unset = true
 		}
 	}
@@ -910,7 +901,7 @@ test_view3d_lensflares :: proc(t: ^testing.T) {
 	testing.expect_value(t, other, 0)
 }
 
-// A ShaderMaterial given to one part of a model (here its material "Red") is
+// A custom material given to one part of a model (here its material "Red") is
 // compiled and drawn in place of the file's material (red): the triangle
 // draws green, with nothing else in the view to compile that shader first.
 @(test)
@@ -932,8 +923,7 @@ test_view3d_part_shader :: proc(t: ^testing.T) {
 		parts[0] = {of = .Material, name = "Red", state = {}, material = Model_Material{
 			material = o3d.MATERIAL_DEFAULT,
 			shader = Shader_Material{
-				vertex_shader = "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-				fragment_shader = "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }",
+				surface = "vec4 surface(Surface_In s, Params p) { return vec4(0.0, 1.0, 0.0, 1.0); }",
 			},
 		}}
 		view3d(ctx, f, {
@@ -1100,38 +1090,4 @@ test_look_at_world :: proc(t: ^testing.T) {
 	// Without a look, the rotation is kept as given.
 	plain := pose_world(parent, {}, {0, 0, 1}, {1, 1, 1}, nil)
 	testing.expect(t, plain == parent * o3d.compose({}, {0, 0, 1}, {1, 1, 1}))
-}
-
-// What o3d lets go of waits in the table its owner gave it: the thread that
-// presents gives it back, so none of it reaches SDL from another thread.
-@(test)
-test_view3d_gpu_lets_go_through_the_table :: proc(t: ^testing.T) {
-	sync.guard(&sdl_lock)
-	if !sdl.Init({.VIDEO}) {
-		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
-		if !sdl.Init({.VIDEO}) {
-			log.info("no SDL video: GPU skipped")
-			return
-		}
-	}
-	defer sdl.Quit()
-	device := sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil)
-	if device == nil {
-		log.infof("no SDL_GPU device (%s): GPU skipped", sdl.GetError())
-		return
-	}
-	defer sdl.DestroyGPUDevice(device)
-	table: o3d_gpu.Retired
-	defer o3d_gpu.retired_destroy(&table)
-	defer o3d_gpu.retired_release(device, &table)
-	g := View3d_Gpu {
-		device  = device,
-		retired = &table,
-	}
-	if !testing.expect(t, view3d_gpu_ready(&g)) {
-		view3d_gpu_destroy(&g)
-		return
-	}
-	view3d_gpu_destroy(&g)
-	testing.expect(t, len(table.textures) > 0, "a GPU's textures wait in the table")
 }

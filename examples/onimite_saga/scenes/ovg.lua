@@ -18,7 +18,7 @@ end
 local function ovg(f, lb, gb)
   fx.pop(f, 0, "#ff2d95", "#8a5cff", "#ffe14d", look.kick(gb))
   family.left(lb, "built on our own · 1/3 · ../ovg", "OVG", { "A 2D vector canvas for Odin.", "Femtovg, grown way past it." },
-    { "Vulkan · Metal · D3D12", "software fallback", "every SVG filter", "Lottie + SVG in", "shaped text" }, look.LEMON)
+    { "Vulkan · Metal", "software fallback", "every SVG filter", "Lottie + SVG in", "shaped text" }, look.LEMON)
   family.frame(lb, look.PINK)
   local s = snap(lb - 0.5)
   group({ clip = { x = family.PANEL.x + 8, y = family.PANEL.y + 8, w = family.PANEL.w - 16, h = family.PANEL.h - 16, rx = 38 }, opacity = clamp01(s * 3) }, function()

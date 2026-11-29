@@ -8,7 +8,7 @@ import "deps:o3d"
 import common "deps:oicut/common"
 import "deps:oksl"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
+import vggpu "deps:ovg/gpu"
 import vglottie "deps:ovg/lottie"
 import vgsvg "deps:ovg/svg"
 
@@ -66,7 +66,6 @@ Renderer :: struct {
 	// media's eviction count they were last checked against.
 	images:    map[string]Canvas_Image,
 	evictions: u64,
-	layers:    vg.Layer_Stack,
 	path:      vg.Path,
 	// What the outer shape or text still uses while a pattern tile it is
 	// painted with draws (by depth): its scratch path and its layout.
@@ -163,7 +162,6 @@ renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1
 renderer_destroy :: proc(r: ^Renderer) {
 	pool_work_destroy(&r.work)
 	cpu_drawing_destroy(&r.own_cpu)
-	vg.layer_stack_destroy(&r.layers, &r.canvas)
 	video_images_destroy(&r.video_images, &r.canvas)
 	shader_state_destroy(&r.shader_state, &r.canvas)
 	view3d_state_destroy(&r.view3d)
@@ -214,7 +212,7 @@ renderer_destroy :: proc(r: ^Renderer) {
 	virtual.arena_destroy(&r.arena)
 	motion_destroy(&r.motion)
 	frame_blur_destroy(&r.blur)
-	if r.blur_gpu.color != nil {
+	if r.blur_gpu.color != 0 {
 		frame_blur_gpu_destroy(r.gpu3d, &r.blur_gpu)
 	}
 	r^ = {}
@@ -240,8 +238,8 @@ render_frame :: proc(r: ^Renderer, index: int, output: vg.Render_Output = 0, rea
 		return r.software.pixels
 	}
 	if r.shutter > 0 && r.gpu3d != nil {
-		out := (^vgsdl.Output)(uintptr(output))
-		if err := frame_blur_gpu(r.gpu3d, &r.blur_gpu, (^vgsdl.SDL_Backend)(r.canvas.backend.data), out.texture if out != nil else nil, {r.width, r.height}); err != nil {
+		out := (^vggpu.Output)(uintptr(output))
+		if err := frame_blur_gpu(r.gpu3d, &r.blur_gpu, (^vggpu.Gpu_Backend)(r.canvas.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, {r.width, r.height}); err != nil {
 			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
 		}
 	}
@@ -340,9 +338,7 @@ draw_tree :: proc(r: ^Renderer) {
 	clear(&r.boxes)
 	clear(&r.texts)
 	r.read_alpha = 1
-	vg.layer_stack_begin(&r.layers, &r.canvas, r.width, r.height, nil, r.ctx.tree.uses_blend)
 	draw_children(r, 0)
-	vg.layer_stack_end(&r.layers, &r.canvas)
 }
 
 // Draws node `i` of the built frame alone (its opacity included) into a
@@ -357,9 +353,7 @@ render_node :: proc(r: ^Renderer, i: i32, box: vg.Rect, pw, ph: u32) -> []u8 {
 	vg.clear_rect(c, 0, 0, pw, ph, TRANSPARENT)
 	vg.scale(c, f32(pw) / box.w, f32(ph) / box.h)
 	vg.translate(c, -box.x, -box.y)
-	vg.layer_stack_begin(&r.layers, c, pw, ph, nil, false)
 	draw_node(r, i)
-	vg.layer_stack_end(&r.layers, c)
 	flush_frame(r, 0)
 	if r.is_software {
 		return r.software.pixels
@@ -380,10 +374,8 @@ flush_frame :: proc(r: ^Renderer, output: vg.Render_Output) {
 	}
 	list := jobs.list[:jobs.count]
 	if r.gpu3d == nil {
-		// the CPU renders them at their rows, reading the tables
-		sync.shared_lock(&r.media.view3d.lock)
+		// the CPU renders them at their rows (`view3d_job_run_software`)
 		vg.flush(&r.canvas, output)
-		sync.shared_unlock(&r.media.view3d.lock)
 		jobs.count = 0
 		return
 	}
@@ -614,16 +606,16 @@ draw_group :: proc(r: ^Renderer, i: i32, g: Group) {
 		}
 		vg.clip_path(c, &clip, g.clip_rule)
 	}
-	vg.layer_push(&r.layers, c, params)
+	vg.layer_push(c, params)
 	if g.masked {
 		if m := mask_child(r, i); m != NO_NODE {
-			vg.layer_mask_begin(&r.layers, c)
+			vg.layer_mask_begin(c)
 			draw_children(r, m)
-			vg.layer_mask_end(&r.layers, c)
+			vg.layer_mask_end(c)
 		}
 	}
 	draw_children(r, i)
-	vg.layer_pop(&r.layers, c)
+	vg.layer_pop(c)
 }
 
 // Whether a node paints once: one fill or one stroke of one shape, an
@@ -768,7 +760,7 @@ pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bo
 	s := vg.transform_average_scale(vg.current_transform(c))
 	pw := max(u32(math.ceil(w * s)), 1)
 	ph := max(u32(math.ceil(h * s)), 1)
-	tile := vg.layer_pattern_begin(&r.layers, c, pw, ph)
+	tile := vg.layer_pattern_begin(c, pw, ph)
 	r.clip_depth += 1
 	defer r.clip_depth -= 1
 	r.offscreen += 1
@@ -794,7 +786,7 @@ pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bo
 	r.pattern_depth -= 1
 	pattern_swap(r)
 	vg.restore(c)
-	vg.layer_pattern_end(&r.layers, c)
+	vg.layer_pattern_end(c)
 	return vg.paint_image(tile, x, y, w, h, 0), true
 }
 
@@ -824,7 +816,7 @@ draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format 
 	defer r.clip_depth -= 1
 	r.offscreen += 1
 	defer r.offscreen -= 1
-	img := vg.layer_image_begin(&r.layers, c, pw, ph, format)
+	img := vg.layer_image_begin(c, pw, ph, format)
 	outer_format := r.content_format
 	r.content_format = format
 	defer r.content_format = outer_format
@@ -838,7 +830,7 @@ draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format 
 	draw_children(r, content)
 	r.crisp_depth = crisp
 	vg.restore(c)
-	vg.layer_image_end(&r.layers, c)
+	vg.layer_image_end(c)
 	return img
 }
 

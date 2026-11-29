@@ -32,7 +32,6 @@ test_preview_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, press(&app, &s, .J, {.Shift}).kind, Command_Kind.Frame_Start)
 	testing.expect_value(t, press(&app, &s, .Zero, {.Control}).kind, Command_Kind.Timeline_Fit)
 	testing.expect_value(t, press(&app, &s, .S, {.Shift}).regs.count, -1)
-	testing.expect_value(t, press(&app, &s, .O, {.Control}).kind, Command_Kind.File_Dialog)
 	testing.expect_value(t, press(&app, &s, .Q, {.Control}).kind, Command_Kind.None)
 	testing.expect_value(t, press(&app, &s, .D).regs.spec, "video:problems")
 	testing.expect_value(t, press(&app, &s, .I).regs.spec, "video:media")

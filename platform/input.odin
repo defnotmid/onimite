@@ -1,10 +1,9 @@
 package platform
 
-import "core:c"
 import "core:strings"
-import sdl "vendor:sdl3"
+import win "deps:oplat/window"
 
-// The keyboard's keys, by position (SDL scancodes, mapped below).
+// The keyboard's keys, by position (window/'s keys, mapped below).
 Key :: enum u8 {
 	None,
 	A,
@@ -159,9 +158,9 @@ Event :: struct {
 	position:  [2]f32, // pixels
 	delta:     [2]f32, // Scroll
 	character: rune, // Text
-	// Text the key press just before it typed: SDL sends a key's text back
-	// to back with its KEY_DOWN, from the same handler, where an input
-	// method's commit comes on its own (oui's and onib's rule).
+	// Text the key press just before it typed, where an input method's
+	// commit (or a dead key's composition) comes on its own (oui's and
+	// onib's rule).
 	from_press: bool,
 }
 // RAD's wheel units a notch (WHEEL_DELTA).
@@ -174,24 +173,25 @@ Input :: struct {
 	mouse_prev:    [2]f32,
 	mouse_delta:   [2]f32,
 	events:        [dynamic]Event, // this frame's, in order
-	// The modifiers held, as SDL reports them at the last key event (AltGr
-	// is its MODE, not Alt), seeded when focus arrives.
+	// The modifiers held, as the last key event carried them, seeded when
+	// focus arrives.
 	mods:          Modifiers,
 	// Whether the window has the keyboard's focus; unfocused, the pointer
 	// is away (at -100, -100, as RAD's) half a second after it last moved.
 	focused:       bool,
-	// The last SDL event was a mapped KEY_DOWN: a TEXT_INPUT now is its
-	// text (`from_press`).
+	// The last event was a mapped key press: text now is its text
+	// (`from_press`), unless an input method composed it.
 	after_press:   bool,
 	moved_ns:      u64,
-	dropped_files: [dynamic]string, // dropped on the window or picked in the open-file dialog this frame (owned)
+	dropped_files: [dynamic]string, // dropped on the window this frame (owned)
 	primed:        bool, // first tick has established button state
 	user_seen:     bool, // a real motion, button, or key event has arrived
 }
 
-// The SDL scancode of each Key.
-key_scancodes := [Key]sdl.Scancode {
-	.None          = .UNKNOWN,
+// The Key of each of window/'s keys (.None for those the set doesn't
+// name); the keypad's Enter is Return (RAD's window layer maps both to it).
+// Control is ⌘ on macOS.
+KEY_OF :: #partial [win.Key]Key {
 	.A             = .A,
 	.B             = .B,
 	.C             = .C,
@@ -218,16 +218,16 @@ key_scancodes := [Key]sdl.Scancode {
 	.X             = .X,
 	.Y             = .Y,
 	.Z             = .Z,
-	.Zero          = ._0,
-	.One           = ._1,
-	.Two           = ._2,
-	.Three         = ._3,
-	.Four          = ._4,
-	.Five          = ._5,
-	.Six           = ._6,
-	.Seven         = ._7,
-	.Eight         = ._8,
-	.Nine          = ._9,
+	.Num_0         = .Zero,
+	.Num_1         = .One,
+	.Num_2         = .Two,
+	.Num_3         = .Three,
+	.Num_4         = .Four,
+	.Num_5         = .Five,
+	.Num_6         = .Six,
+	.Num_7         = .Seven,
+	.Num_8         = .Eight,
+	.Num_9         = .Nine,
 	.F1            = .F1,
 	.F2            = .F2,
 	.F3            = .F3,
@@ -240,81 +240,62 @@ key_scancodes := [Key]sdl.Scancode {
 	.F10           = .F10,
 	.F11           = .F11,
 	.F12           = .F12,
-	.F13           = .F13,
-	.F14           = .F14,
-	.F15           = .F15,
-	.F16           = .F16,
-	.F17           = .F17,
-	.F18           = .F18,
-	.F19           = .F19,
-	.F20           = .F20,
-	.F21           = .F21,
-	.F22           = .F22,
-	.F23           = .F23,
-	.F24           = .F24,
-	.Space         = .SPACE,
-	.Enter         = .RETURN,
-	.Escape        = .ESCAPE,
-	.Backspace     = .BACKSPACE,
-	.Delete        = .DELETE,
-	.Tab           = .TAB,
-	.Home          = .HOME,
-	.End           = .END,
-	.Page_Up       = .PAGEUP,
-	.Page_Down     = .PAGEDOWN,
-	.Insert        = .INSERT,
-	.Left          = .LEFT,
-	.Right         = .RIGHT,
-	.Up            = .UP,
-	.Down          = .DOWN,
-	.Grave         = .GRAVE,
-	.Minus         = .MINUS,
-	.Equal         = .EQUALS,
-	.Left_Bracket  = .LEFTBRACKET,
-	.Right_Bracket = .RIGHTBRACKET,
-	.Backslash     = .BACKSLASH,
-	.Semicolon     = .SEMICOLON,
-	.Apostrophe    = .APOSTROPHE,
-	.Comma         = .COMMA,
-	.Period        = .PERIOD,
-	.Slash         = .SLASH,
-	.Caps_Lock     = .CAPSLOCK,
-	.Scroll_Lock   = .SCROLLLOCK,
-	.Num_Lock      = .NUMLOCKCLEAR,
-	.Print_Screen  = .PRINTSCREEN,
-	.Pause         = .PAUSE,
-	.Menu          = .APPLICATION,
-	.Num_0         = .KP_0,
-	.Num_1         = .KP_1,
-	.Num_2         = .KP_2,
-	.Num_3         = .KP_3,
-	.Num_4         = .KP_4,
-	.Num_5         = .KP_5,
-	.Num_6         = .KP_6,
-	.Num_7         = .KP_7,
-	.Num_8         = .KP_8,
-	.Num_9         = .KP_9,
-	.Num_Slash     = .KP_DIVIDE,
-	.Num_Star      = .KP_MULTIPLY,
-	.Num_Minus     = .KP_MINUS,
-	.Num_Plus      = .KP_PLUS,
-	.Num_Period    = .KP_PERIOD,
-	.LShift        = .LSHIFT,
-	.RShift        = .RSHIFT,
-	// LCtrl/RCtrl are the ⌘ keys on macOS.
-	.LCtrl         = .LGUI when ODIN_OS == .Darwin else .LCTRL,
-	.RCtrl         = .RGUI when ODIN_OS == .Darwin else .RCTRL,
-	.LAlt          = .LALT,
-	.RAlt          = .RALT,
-}
-
-// The Key of an SDL scancode, .None for a key the set doesn't name; the
-// keypad's Enter is Return (RAD's window layer maps both to it).
-key_of_scancode :: proc(sc: sdl.Scancode) -> Key {
-	if sc == .UNKNOWN do return .None
-	if sc == .KP_ENTER do return .Enter
-	for code, k in key_scancodes do if code == sc do return k
-	return .None
+	.Space         = .Space,
+	.Enter         = .Enter,
+	.Numpad_Enter  = .Enter,
+	.Escape        = .Escape,
+	.Backspace     = .Backspace,
+	.Delete        = .Delete,
+	.Tab           = .Tab,
+	.Home          = .Home,
+	.End           = .End,
+	.Page_Up       = .Page_Up,
+	.Page_Down     = .Page_Down,
+	.Insert        = .Insert,
+	.Left          = .Left,
+	.Right         = .Right,
+	.Up            = .Up,
+	.Down          = .Down,
+	.Grave         = .Grave,
+	.Minus         = .Minus,
+	.Equal         = .Equal,
+	.Left_Bracket  = .Left_Bracket,
+	.Right_Bracket = .Right_Bracket,
+	.Backslash     = .Backslash,
+	.Semicolon     = .Semicolon,
+	.Apostrophe    = .Apostrophe,
+	.Comma         = .Comma,
+	.Period        = .Period,
+	.Slash         = .Slash,
+	.Caps_Lock     = .Caps_Lock,
+	.Scroll_Lock   = .Scroll_Lock,
+	.Num_Lock      = .Num_Lock,
+	.Print_Screen  = .Print_Screen,
+	.Pause         = .Pause,
+	.Menu          = .Menu,
+	.Numpad_0      = .Num_0,
+	.Numpad_1      = .Num_1,
+	.Numpad_2      = .Num_2,
+	.Numpad_3      = .Num_3,
+	.Numpad_4      = .Num_4,
+	.Numpad_5      = .Num_5,
+	.Numpad_6      = .Num_6,
+	.Numpad_7      = .Num_7,
+	.Numpad_8      = .Num_8,
+	.Numpad_9      = .Num_9,
+	.Numpad_Divide = .Num_Slash,
+	.Numpad_Multiply = .Num_Star,
+	.Numpad_Minus  = .Num_Minus,
+	.Numpad_Plus   = .Num_Plus,
+	.Numpad_Decimal = .Num_Period,
+	.Left_Shift    = .LShift,
+	.Right_Shift   = .RShift,
+	.Left_Ctrl     = .None when ODIN_OS == .Darwin else .LCtrl,
+	.Right_Ctrl    = .None when ODIN_OS == .Darwin else .RCtrl,
+	.Left_Super    = .LCtrl when ODIN_OS == .Darwin else .None,
+	.Right_Super   = .RCtrl when ODIN_OS == .Darwin else .None,
+	.Left_Alt      = .LAlt,
+	.Right_Alt     = .RAlt,
 }
 
 // ---- per-frame queries ----
@@ -334,20 +315,19 @@ any_input_down :: proc(p: ^Platform) -> bool {
 	return false
 }
 
-// Events are transport; only changed input data invalidates presentation. SDL
-// may deliver window/device events that have no visible consequence, so the
+// Events are transport; only changed input data invalidates presentation. The
+// window may deliver events that have no visible consequence, so the
 // viewer must not turn the broad `had_event` bit into a permanent render clock.
 frame_input_changed :: proc(p: ^Platform) -> bool {
 	inp := &p.input
 	return len(inp.events) > 0 || inp.mouse != inp.mouse_prev || len(inp.dropped_files) > 0
 }
 
-// The modifiers a key event carries (SDL's, at the event).
-modifiers_of_keymod :: proc(mods: sdl.Keymod) -> (out: Modifiers) {
-	control := (.LGUI in mods || .RGUI in mods) when ODIN_OS == .Darwin else (.LCTRL in mods || .RCTRL in mods)
-	if control do out += {.Control}
-	if .LSHIFT in mods || .RSHIFT in mods do out += {.Shift}
-	if .LALT in mods || .RALT in mods do out += {.Alt}
+// The modifiers an event carries (window/'s, at the event).
+modifiers_of :: proc(mods: win.Modifiers) -> (out: Modifiers) {
+	if (.Super when ODIN_OS == .Darwin else .Ctrl) in mods do out += {.Control}
+	if .Shift in mods do out += {.Shift}
+	if .Alt in mods do out += {.Alt}
 	return
 }
 
@@ -378,23 +358,23 @@ input_dropped_files_clear :: proc(inp: ^Input) {
 	clear(&inp.dropped_files)
 }
 
-// A mouse button's event at `at` (window coordinates): its level state and
-// its press or release, in order.
-input_button :: proc(p: ^Platform, button: u8, down: bool, at: [2]f32) {
+// A mouse button's event at `at` (pixels): its level state and its press
+// or release, in order.
+input_button :: proc(p: ^Platform, button: win.Mouse_Button, down: bool, at: [2]f32) {
 	inp := &p.input
 	b: Mouse_Button
-	switch button {
-	case sdl.BUTTON_LEFT:
+	#partial switch button {
+	case .Left:
 		b = .Left
-	case sdl.BUTTON_MIDDLE:
+	case .Middle:
 		b = .Middle
-	case sdl.BUTTON_RIGHT:
+	case .Right:
 		b = .Right
 	case:
 		return
 	}
 	inp.mb_down[b] = down
-	append(&inp.events, Event{kind = .Mouse_Press if down else .Mouse_Release, button = b, modifiers = inp.mods, position = window_to_pixels(p, at)})
+	append(&inp.events, Event{kind = .Mouse_Press if down else .Mouse_Release, button = b, modifiers = inp.mods, position = at})
 }
 
 _pump :: proc(p: ^Platform) {
@@ -405,113 +385,20 @@ _pump :: proc(p: ^Platform) {
 	p.resized = false
 	p.had_event = false
 
-	ev: sdl.Event
-	for sdl.PollEvent(&ev) {
-		p.had_event = true
-		// (a mapped KEY_DOWN: the TEXT_INPUT right after it is its text)
-		pressed := false
-		defer inp.after_press = pressed
-		#partial switch ev.type {
-		case .QUIT:
-			p.should_close = true
-		case .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_RESIZED, .WINDOW_DISPLAY_SCALE_CHANGED, .WINDOW_DISPLAY_CHANGED:
-			_update_size(p)
-			p.resized = true
-		case .MOUSE_WHEEL:
-			// RAD's units: a notch is 120, down and right positive.
-			at := window_to_pixels(p, {ev.wheel.mouse_x, ev.wheel.mouse_y})
-			append(&inp.events, Event{kind = .Scroll, modifiers = inp.mods, position = at, delta = {ev.wheel.x, -ev.wheel.y} * WHEEL_NOTCH})
-		case .KEY_DOWN:
-			inp.user_seen = true
-			when #config(ONIMITE_INPUT_DEBUG, false) {
-				fmt.eprintfln("input: key %v down repeat=%v (t=%.2f)", ev.key.scancode, ev.key.repeat, f64(sdl.GetTicksNS() - p.start_ns) / 1e9)
-			}
-			// A repeat is flagged by SDL, or arrives as a second KEY_DOWN for
-			// a key still down (SDL3 on Wayland sends compositor repeats that
-			// way, with the flag clear); both count as typed again.
-			if k := key_of_scancode(ev.key.scancode); k != .None {
-				mods := modifiers_of_keymod(ev.key.mod)
-				inp.mods = mods
-				append(&inp.events, Event{kind = .Key_Press, key = k, repeat = ev.key.repeat || inp.key_down[k], modifiers = mods, position = inp.mouse})
-				inp.key_down[k] = true
-				// Enter types a newline, as RAD's window layer gives it.
-				if k == .Enter && mods & {.Control, .Alt} == {} {
-					append(&inp.events, Event{kind = .Text, modifiers = mods, position = inp.mouse, character = '\n', from_press = true})
-				}
-				pressed = true
-			}
-		case .KEY_UP:
-			inp.mods = modifiers_of_keymod(ev.key.mod)
-			if k := key_of_scancode(ev.key.scancode); k != .None {
-				inp.key_down[k] = false
-				append(&inp.events, Event{kind = .Key_Release, key = k, modifiers = inp.mods, position = inp.mouse})
-			}
-		case .MOUSE_MOTION:
-			inp.user_seen = true
-			inp.mouse = window_to_pixels(p, {ev.motion.x, ev.motion.y})
-			inp.moved_ns = sdl.GetTicksNS()
-		case .MOUSE_BUTTON_DOWN:
-			inp.user_seen = true
-			input_button(p, ev.button.button, true, {ev.button.x, ev.button.y})
-			when #config(ONIMITE_INPUT_DEBUG, false) {
-				fmt.eprintfln("input: button %d down at %.0f,%.0f (t=%.2f)", ev.button.button, ev.button.x, ev.button.y, f64(sdl.GetTicksNS() - p.start_ns) / 1e9)
-			}
-		case .MOUSE_BUTTON_UP:
-			input_button(p, ev.button.button, false, {ev.button.x, ev.button.y})
-			when #config(ONIMITE_INPUT_DEBUG, false) {
-				fmt.eprintfln("input: button %d up at %.0f,%.0f (t=%.2f)", ev.button.button, ev.button.x, ev.button.y, f64(sdl.GetTicksNS() - p.start_ns) / 1e9)
-			}
-		case .WINDOW_FOCUS_GAINED, .WINDOW_FOCUS_LOST, .WINDOW_MOUSE_ENTER, .WINDOW_MOUSE_LEAVE:
-			// Buttons and keys held across a focus or pointer boundary are
-			// let go here as state, with no release (RAD's): the compositor
-			// will not tell us later.
-			if ev.type == .WINDOW_MOUSE_LEAVE do inp.mb_down = {}
-			if ev.type == .WINDOW_FOCUS_LOST do input_focus_lost(inp)
-			if ev.type == .WINDOW_FOCUS_GAINED {
-				// Keys already held when focus arrives never send KEY_DOWN;
-				// seed them from the level state once, as state, not edges.
-				inp.focused = true
-				inp.mods = modifiers_of_keymod(sdl.GetModState())
-				nkeys: c.int
-				ks := sdl.GetKeyboardState(&nkeys)
-				inp.key_down = {}
-				for code, k in key_scancodes {
-					if code != .UNKNOWN && int(code) < int(nkeys) && ks[int(code)] {
-						inp.key_down[k] = true
-					}
-				}
-			}
-			when #config(ONIMITE_INPUT_DEBUG, false) {
-				fmt.eprintfln("input: window event %v (t=%.2f)", ev.type, f64(sdl.GetTicksNS() - p.start_ns) / 1e9)
-			}
-		case .TEXT_INPUT:
-			// A character an event, as RAD's, whatever the modifiers but
-			// Alt alone (text_typed).
-			if mods := inp.mods; ev.text.text != nil && text_typed(mods) {
-				for r in string(ev.text.text) do append(&inp.events, Event{kind = .Text, modifiers = mods, position = inp.mouse, character = r, from_press = inp.after_press})
-			}
-		case .DROP_FILE:
-			if ev.drop.data != nil {
-				append(&inp.dropped_files, strings.clone(string(ev.drop.data)))
-			}
+	buf: [64]win.Event
+	// What idle_wait woke for first, then what has come since.
+	for &ev in p.waited do input_event(p, &ev)
+	clear(&p.waited)
+	if p.window != 0 {
+		for {
+			got := win.poll(buf[:])
+			for &ev in got do input_event(p, &ev)
+			if len(got) < len(buf) do break
 		}
 	}
-	// A file picked in the open-file dialog arrives like a dropped one.
-	if path, ok := _file_dialog_take(p); ok {
-		append(&inp.dropped_files, path)
-	}
 
-	// Key and button state comes from the events above, never from SDL's
-	// polled level state: on Wayland the polled mask can report a button as
-	// held for a moment when the pointer is warped into a freshly focused
-	// window, which read as a click on whatever sat under it.
-
-	// SDL window coordinates use pixel density, not the user's UI scale.
-	mx, my: f32
-	_ = sdl.GetMouseState(&mx, &my)
-	inp.mouse = window_to_pixels(p, {mx, my})
 	// Unfocused and not moved for half a second, the pointer is away (RAD's).
-	if !inp.focused && sdl.GetTicksNS() - inp.moved_ns > 500_000_000 do inp.mouse = {-100, -100}
+	if !inp.focused && now_ns() - inp.moved_ns > 500_000_000 do inp.mouse = {-100, -100}
 	inp.mouse_delta = inp.mouse - inp.mouse_prev
 	// A button already held when the window appears is state, not an edge:
 	// without this the first tick reports a press wherever the cursor sits
@@ -524,6 +411,79 @@ _pump :: proc(p: ^Platform) {
 	}
 }
 
-window_to_pixels :: proc(p: ^Platform, point: [2]f32) -> [2]f32 {
-	return point * (p.pixel_density > 0 ? p.pixel_density : 1)
+// One of window/'s events into the frame's input. Key and button state comes
+// from the events, never from polled level state, but on focus.
+input_event :: proc(p: ^Platform, ev: ^win.Event) {
+	inp := &p.input
+	p.had_event = true
+	// (a mapped key press: the text right after it is its text)
+	pressed := false
+	defer inp.after_press = pressed
+	at := [2]f32{ev.x, ev.y} * p.pixel_density
+	key_of := KEY_OF
+	#partial switch ev.kind {
+	case .Close:
+		p.should_close = true
+	case .Resize, .Scale_Change:
+		_update_size(p)
+		p.resized = true
+	case .Scroll:
+		// RAD's units: a notch is 120, down and right positive.
+		append(&inp.events, Event{kind = .Scroll, modifiers = modifiers_of(ev.mods), position = inp.mouse, delta = {ev.dx, ev.dy} * WHEEL_NOTCH})
+	case .Key_Down:
+		inp.user_seen = true
+		if k := key_of[ev.key]; k != .None {
+			mods := modifiers_of(ev.mods)
+			inp.mods = mods
+			// A repeat is flagged, or arrives as a second press of a key
+			// still down; both count as typed again.
+			append(&inp.events, Event{kind = .Key_Press, key = k, repeat = ev.repeat || inp.key_down[k], modifiers = mods, position = inp.mouse})
+			inp.key_down[k] = true
+			pressed = true
+		}
+	case .Key_Up:
+		inp.mods = modifiers_of(ev.mods)
+		if k := key_of[ev.key]; k != .None {
+			inp.key_down[k] = false
+			append(&inp.events, Event{kind = .Key_Release, key = k, modifiers = inp.mods, position = inp.mouse})
+		}
+	case .Mouse_Move:
+		inp.user_seen = true
+		inp.mouse = at
+		inp.moved_ns = now_ns()
+	case .Mouse_Down:
+		inp.user_seen = true
+		inp.mouse = at
+		input_button(p, ev.button, true, at)
+	case .Mouse_Up:
+		inp.mouse = at
+		input_button(p, ev.button, false, at)
+	case .Mouse_Leave:
+		// Buttons held across the pointer leaving are let go here as state,
+		// with no release (RAD's): the compositor will not tell us later.
+		inp.mb_down = {}
+	case .Focus:
+		if !ev.focused {
+			input_focus_lost(inp)
+		} else {
+			// Keys already held when focus arrives send no press; they are
+			// seeded from the level state once, as state, not edges.
+			inp.focused = true
+			inp.mods = modifiers_of(ev.mods)
+			inp.key_down = {}
+			held: [32]win.Key
+			for k in win.held_keys(p.window, held[:]) {
+				if mapped := key_of[k]; mapped != .None do inp.key_down[mapped] = true
+			}
+		}
+	case .Text:
+		// A character an event, as RAD's, whatever the modifiers but Alt
+		// alone (text_typed); Enter types '\n' (window/ sends it).
+		mods := modifiers_of(ev.mods)
+		if text_typed(mods) {
+			for r in win.event_text(ev) do append(&inp.events, Event{kind = .Text, modifiers = mods, position = inp.mouse, character = r, from_press = inp.after_press && !ev.composed})
+		}
+	case .Drop:
+		for path in win.event_drop_paths(ev) do append(&inp.dropped_files, strings.clone(path))
+	}
 }

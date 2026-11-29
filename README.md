@@ -27,13 +27,12 @@ onimite preview examples/why_onimite/video.lua      # plays with sound, reloads 
 onimite inspect examples/why_onimite/video.lua      # what is wrong, by script line
 ```
 
-- **Small.** One binary and the SDL3 library beside it (and Lua's DLL on
-  Windows); [BENCHMARK.md](BENCHMARK.md) gives each archive's size as
+- **Small.** One binary (and Lua's DLL beside it on Windows); [BENCHMARK.md](BENCHMARK.md) gives each archive's size as
   downloaded and unpacked. Nothing else to install, no build step per
   video. (`say()`'s voice models are an
   optional 981 MB download, made on first use.)
-- **Fast.** Frames are built on every core and drawn on the GPU (Vulkan,
-  Metal, Direct3D 12), with hardware encoding when there is one.
+- **Fast.** Frames are built on every core and drawn on the GPU (Vulkan or
+  Metal), with hardware encoding when there is one.
   [BENCHMARK.md](BENCHMARK.md) races it against every fframes example
   ported 1:1 on each release: wall time, CPU time and memory, fframes'
   wins included.
@@ -57,15 +56,15 @@ onimite is built from sibling Odin projects and Odin's vendor packages:
 
 | piece | what |
 | --- | --- |
-| [`ovg`](https://github.com/defnotmid/ovg) | 2D vector canvas (femtovg lineage): software backend + SDL_GPU (Vulkan / Metal / Direct3D 12) |
+| [`ovg`](https://github.com/defnotmid/ovg) | 2D vector canvas (femtovg lineage): a software backend and a GPU one on oplat (Vulkan / Metal) |
 | [`oglyph`](https://github.com/defnotmid/oglyph) | fonts and OpenType text shaping in native Odin (HarfBuzz's rules, checked against it), which ovg draws text through |
 | [`oicut`](https://github.com/defnotmid/oicut) | H.264 / H.265 / AAC codecs (native Odin, Vulkan Video when available), MP4, clip decoding; every image (PNG, JPEG, GIF, WebP, ...) and audio file (WAV, FLAC, MP3, Ogg, M4A) |
 | [`oksl`](https://github.com/defnotmid/oksl) | shader compiler for SkSL, Shadertoy and GLSL: SPIR-V, MSL and a CPU program (machine code through its JIT on Linux and macOS, AVX2 on x86-64 and NEON on arm64; an interpreter on Windows); ovg and o3d write their own shaders in it too |
 | [`ottis`](https://github.com/defnotmid/ottis) | text to speech with word timings (Kyutai's Pocket TTS through ONNX Runtime, loaded at run time; models downloaded on first use) |
 | [`odawg`](https://github.com/defnotmid/odawg) | sound in Tone.js's vocabulary: songs composed from data (`song{}`, `sound{}`), the mix, master and preview stream, loudness, onsets and spectra; sample sets downloaded on first use |
-| [`o3d`](https://github.com/defnotmid/o3d) | 3D in three.js's vocabulary: an SDL_GPU renderer and a software one drawing the same pixels, glTF 2.0 (skins, morph targets, animations), 3MF and OBJ import |
+| [`o3d`](https://github.com/defnotmid/o3d) | 3D in three.js's vocabulary: a GPU renderer on oplat and a software one drawing the same pixels, glTF 2.0 (skins, morph targets, animations), 3MF and OBJ import |
+| [`oplat`](https://github.com/defnotmid/oplat) | the platform in native Odin: the preview's window and input (Wayland, AppKit, Win32), the GPU (Vulkan 1.3, Metal 3) and sound |
 | `vendor:lua/5.4` | the script runtime |
-| `vendor:sdl3` | GPU device and the preview window |
 
 ## Features
 
@@ -104,7 +103,7 @@ onimite is built from sibling Odin projects and Odin's vendor packages:
   MeshPhysicalMaterial (clear coat, sheen, glass), MeshBasicMaterial,
   MeshToonMaterial with cartoon outlines,
   LineBasicMaterial and PointsMaterial with texture
-  maps, and GLSL ES ShaderMaterial; an equirectangular environment and
+  maps, and custom GLSL ES materials; an equirectangular environment and
   background; glTF 2.0, 3MF and OBJ models, including skinned characters, morph
   targets and punctual lights, posed at a time of their animations with
   optional `morphs` and `material` overrides) into a box
@@ -217,14 +216,14 @@ with the tag as their `--version`, and publishes a GitHub release:
 
 | asset | |
 | --- | --- |
-| `onimite-vX.Y.Z-linux-x86_64.tar.gz` | built on Ubuntu 22.04 (needs glibc 2.34+: its newest symbol) for x86-64-v3 (a CPU with AVX2: Intel Haswell, AMD Excavator or later), `libSDL3.so.0` beside the binary (rpath `$ORIGIN`); needs the system libcurl (`libcurl.so.4`) |
-| `onimite-vX.Y.Z-macos-arm64.tar.gz` | macOS 11+, `libSDL3.0.dylib` beside the binary (rpath `@executable_path`) |
-| `onimite-vX.Y.Z-windows-x86_64.zip` | best effort (unsigned, tested only in CI), left out if the Windows build fails; for x86-64-v3 (AVX2) like the Linux build; `SDL3.dll` and `lua54.dll` beside the binary |
+| `onimite-vX.Y.Z-linux-x86_64.tar.gz` | built on Ubuntu 22.04 (needs glibc 2.34+: its newest symbol) for x86-64-v3 (a CPU with AVX2: Intel Haswell, AMD Excavator or later); needs the system libcurl (`libcurl.so.4`); the GPU through the system's Vulkan loader, and the preview window a Wayland session (no X11), both loaded at run time |
+| `onimite-vX.Y.Z-macos-arm64.tar.gz` | macOS 15+ (Metal 3) |
+| `onimite-vX.Y.Z-windows-x86_64.zip` | best effort (unsigned, tested only in CI), left out if the Windows build fails; for x86-64-v3 (AVX2) like the Linux build; the GPU through Vulkan; `lua54.dll` beside the binary |
 | `onimite-video-skill-vX.Y.Z.tar.gz` | the agent skill as of the tag (`onimite-video/` with `SKILL.md`, `references/` and `LICENSE`), matching the binaries |
 | `SHA256SUMS` | checksums of the archives |
 
 Each archive holds `LICENSE`, `LICENSES/` and `THIRD_PARTY_NOTICES.md` too.
-On macOS the binary and the SDL3 dylib are signed with the Developer ID
+On macOS the binary is signed with the Developer ID
 Application certificate (hardened runtime, secure timestamp) and notarized
 by Apple; a bare binary can't be stapled, so Gatekeeper checks the
 notarization online on first launch. The Linux and Windows builds are not
@@ -361,9 +360,9 @@ does. Sound joins as the script's clips are built, without holding up the
 picture.
 Saving any file in the script's folder reloads it within a quarter second
 (changes in `media/` reload the media); an edit that fails to load is shown
-while the last good version keeps playing. On a machine without a GPU (on
-Windows, also one whose only adapter is Microsoft's software rasterizer) the
-window and its frames draw on the CPU and show through SDL's window surface; it says so on stderr, and
+while the last good version keeps playing. On a machine without a GPU (or whose
+only Vulkan device is a CPU implementation of it, lavapipe or SwiftShader) the
+window and its frames draw on the CPU and show as the window's own pixels; it says so on stderr, and
 the status line reads `software (no GPU)`. The status line shows the GPU,
 the preview resolution, render time, latency and the problems found in the
 frames shown; a click opens them in the Watch. The bar above it holds
@@ -440,8 +439,9 @@ Watch or to quote to an agent.
 
 The window never waits on Lua, a fence or a file: a render worker owns the
 script, the media and the canvas and publishes frames through a mailbox
-(the newest request wins, so scrubbing drops stale frames), SDL's audio
-callback is the playback clock, and the UI thread only draws.
+(the newest request wins, so scrubbing drops stale frames), the sound the
+audio thread has the device play is the playback clock, and the UI thread
+only draws.
 
 The arrows, Home / End, Page Up / Down, Delete, Backspace, Enter and Space
 go to the focused panel (a click on a view focuses its panel): the video's
@@ -479,7 +479,7 @@ repeats. A wheel notch scrolls a list three rows.
 | Up / Down, Page Up / Down, Enter, Space (a focused Watch) | move its cursor row; Enter or Space goes to the row's frame (on an expression: edits it; on a sound's player: plays and pauses it) |
 | typing, Ctrl+V / Delete / Alt+Up, Alt+Down / Ctrl+C (an expression Watch) | add or edit an expression / remove it / move it / copy a row's expression |
 | Ctrl+C / Ctrl+X / Ctrl+V, Ctrl+A (in a field) | copy / cut / paste, select all |
-| Ctrl+O | open a script (or drop a `.lua` file) |
+| drop a `.lua` file on the window | open that script |
 | Esc | closes the list or a Watch's filter, or drops a dragged tab where it was |
 | Q | closes the window |
 
@@ -534,8 +534,8 @@ Each folder in `examples/` is a `video.lua` with its `media/`.
 | `captions_demo` | word-level TikTok captions from Whisper-style JSON, two highlight styles |
 | `lottie_demo` | four Lottie files with text and shapes, one with a text-layer override |
 | `svg_demo` | an SVG bird animated by element id |
-| `three_d` | `view3d{}`: an orbiting camera, shadows, metal, standard, basic and custom `ShaderMaterial` meshes, a transparent label on the floor drawn from its curves, a 2D title over the 3D |
-| `fox` | a downloaded, skinned glTF model (the Khronos Fox) playing its clips, then a `ShaderMaterial` override on the model |
+| `three_d` | `view3d{}`: an orbiting camera, shadows, metal, standard, basic and custom-material meshes, a transparent label on the floor drawn from its curves, a 2D title over the 3D |
+| `fox` | a downloaded, skinned glTF model (the Khronos Fox) playing its clips, then a custom material override on the model |
 | `pip_demo` | Pip, the mascot, in each mood: one pixel-art SVG with parts shown and hidden by id |
 | `transitions` | every standard-library transition between scenes |
 | `physics3d_demo` | 3D rigid bodies (`physics3d{}`): a wrecking ball on a rod knocks down a block tower, instanced with shadows; its contacts place recorded sounds (a wood crash where the ball first hits, a thud per block, the orbs' bounces pitched) |
@@ -595,15 +595,13 @@ mkdir -p build    # a fresh clone has no build/ (gitignored); Odin will not crea
 odin build . -collection:deps=.. -o:speed -out:build/onimite
 ```
 
-`deps` is the parent directory holding `ovg`, `oglyph`, `ocurves`, `oksl`, `oicut`, `ottis`, `o3d` and `odawg`. It
+`deps` is the parent directory holding `ovg`, `oglyph`, `ocurves`, `oksl`, `oplat`, `oicut`, `ottis`, `o3d` and `odawg`. It
 needs Odin dev-2026-11a or later (CI's pin is in `.github/actions/setup-toolchain`). Use
 `-o:speed`: unoptimized builds are many times slower. On Linux the binary
-links the system SDL3 (`pacman -S sdl3`, `apt install libsdl3-dev` on Ubuntu
-25.04+, otherwise build SDL 3 from source as `.github/actions/setup-toolchain`
-does) and libcurl (ottis downloads its models and odawg its sample sets with it: `pacman -S curl`,
-`apt install libcurl4-openssl-dev`); Odin
-ships SDL3 for Windows. Odin's Linux release ships some vendor C libraries
-as source; build them once:
+links libcurl (ottis downloads its models and odawg its sample sets with it: `pacman -S curl`,
+`apt install libcurl4-openssl-dev`); the Vulkan loader, Wayland and the
+sound system are loaded at run time. Odin's Linux release ships some vendor
+C libraries as source; build them once:
 
 ```sh
 bash "$(odin root)/vendor/box2d/build_box2d.sh"   # needs a C compiler; fetches Box2D 3.2.0 (its WASM step may fail: harmless)
@@ -617,21 +615,19 @@ bash .github/ci.sh test
 
 ### macOS
 
-Apple Silicon, SDL_GPU on Metal (ovg, o3d and the encoder compile their shaders
-to MSL with oksl as they start). With the Xcode
-command line tools and Homebrew:
+Apple Silicon and macOS 15 or later, Metal 3 through oplat (ovg, o3d and the
+encoder compile their shaders to MSL with oksl as they start). With the
+Xcode command line tools and Homebrew:
 
 ```sh
-brew install sdl3 lua@5.4        # lua@5.4 is keg-only; `lua` is 5.5
+brew install lua@5.4             # keg-only; `lua` is 5.5
 # vendor:lua links `lua5.4`; point the linker at the keg:
 odin build . -collection:deps=.. -o:speed -out:build/onimite \
     -extra-linker-flags:"-L$(brew --prefix lua@5.4)/lib"
 ```
 
-Tests take the same flag. SDL's Metal driver needs Cocoa, which starts only
-on the main thread, so the GPU tests in `encode` and `onimite` (view3d's GPU
-half) skip under the test runner on macOS. On macOS `render` encodes with
-VideoToolbox, in hardware or Apple's software codecs.
+Tests take the same flag. On macOS `render` encodes with VideoToolbox, in
+hardware or Apple's software codecs.
 
 ## Layout
 
@@ -642,7 +638,7 @@ VideoToolbox, in hardware or Apple's software codecs.
 | `encode/` | `onimite_encode` | RGBA to BT.709 I420 (an oksl compute shader on the GPU, or the CPU), oicut H.264 / H.265, MP4; clip and audio decoding |
 | `app/` | `onimite_app` | command rows and one dispatch (after paf / raddbg): the commands, their output, batches, the preview |
 | `main.odin` | `main` | the command line: parses arguments into command rows |
-| `platform/`, `render/`, `ui/` | | SDL3 window and input, the UI's frame drawn as one ovg canvas (as onib draws its own), the raddbg-style UI (ported from paf) |
+| `platform/`, `render/`, `ui/` | | the window, input and GPU device on oplat, the UI's frame drawn as one ovg canvas (as onib draws its own), the raddbg-style UI (ported from paf) |
 | `tools/` | | `gen_media/` (generated media), `bench.sh`, `threads_check.sh` |
 
 Each package's errors are codes with operands (`*/errors.odin`); text is

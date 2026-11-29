@@ -35,25 +35,19 @@ CARDS[2] = { "SVG", "elements animated by id", 3, look.CYAN, "#0b3a8a", look.LEM
 end }
 -- A small 3D still life (view3d{}, three.js terms) on a turntable: lit,
 -- shadowed, one sphere with its own GLSL; the camera swings round it.
-local BANDS_VERT = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
+-- Bands up the ball, lit in view space (the normal turned by the camera's
+-- view).
+local BANDS_PARAMS = [[
+float uBeat;
+vec3 uA;
+vec3 uB;
 ]]
-local BANDS_FRAG = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-uniform float uBeat;
-uniform vec3 uA;
-uniform vec3 uB;
-void main() {
-  float band = step(0.5, fract(vUv.y * 6.0 - uBeat));
-  float l = 0.35 + 0.65 * max(dot(normalize(vNormal), normalize(vec3(0.4, 0.9, 0.6))), 0.0);
-  gl_FragColor = vec4(mix(uA, uB, band) * l, 1.0);
+local BANDS_SURFACE = [[
+vec4 surface(Surface_In s, Params p) {
+  float band = step(0.5, fract(s.uv.y * 6.0 - p.uBeat));
+  vec3 n = normalize(mat3(s.view) * s.normal);
+  float l = 0.35 + 0.65 * max(dot(n, normalize(vec3(0.4, 0.9, 0.6))), 0.0);
+  return vec4(mix(p.uA, p.uB, band) * l, 1.0);
 }
 ]]
 
@@ -77,8 +71,8 @@ CARDS[3] = { "3D", "three.js terms: lights, shadows, GLSL", 4, look.NIGHT, look.
         material = { color = look.CYAN, roughness = 0.3 }, cast_shadow = true, receive_shadow = true },
       { geometry = { type = "SphereGeometry", radius = 0.75, width_segments = 48, height_segments = 24 },
         position = { 0, 0.75 + 0.5 * hop, -1.2 }, rotation = { 0, gb * 0.6, 0 },
-        material = { type = "ShaderMaterial", vertex_shader = BANDS_VERT, fragment_shader = BANDS_FRAG,
-          uniforms = { uBeat = gb, uA = look.VIOLET, uB = look.LEMON } },
+        material = { params = BANDS_PARAMS, surface = BANDS_SURFACE,
+          values = { uBeat = gb, uA = look.VIOLET, uB = look.LEMON } },
         cast_shadow = true },
       { geometry = { type = "CylinderGeometry", radius_top = 0, radius_bottom = 0.45, height = 1.1, radial_segments = 48 },
         position = { 0.2, 0.55, 1.5 }, material = { color = look.LEMON, roughness = 0.5 }, cast_shadow = true },

@@ -11,9 +11,9 @@ name: Release
 #   SHA256SUMS
 # The registry job then lists the two .mcpb bundles in the official MCP
 # registry (server.json, filled in with this tag).
-# Each archive holds one directory, onimite-TAG-PLATFORM/, with the binary,
-# the SDL3 shared library next to it (lua54.dll too on Windows), LICENSE,
-# LICENSES/ and THIRD_PARTY_NOTICES.md.
+# Each archive holds one directory, onimite-TAG-PLATFORM/, with the binary
+# (lua54.dll next to it on Windows), LICENSE, LICENSES/ and
+# THIRD_PARTY_NOTICES.md.
 
 on:
   push:
@@ -47,7 +47,7 @@ jobs:
             target: windows-x86_64
             best_effort: true
         # macos-x86_64 is left out: Odin publishes no macos-amd64 build of the
-        # pinned release, so it would mean cross-compiling SDL3 and Lua too.
+        # pinned release, so it would mean cross-compiling Lua too.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     continue-on-error: ${{ matrix.best_effort }}
@@ -65,30 +65,36 @@ jobs:
         with:
           repository: defnotmid/ovg
           path: ovg
-          ref: v0.1.16
+          ref: v0.1.25
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ocurves
-          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.0.16: build_append can map the curves by a given frame, which ovg v0.0.73's coarse levels build with; ovg v0.0.73 needs it).
-          ref: v0.1.1
+          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.3: FORMAT 2 grids, which o3d v0.1.9 and ovg v0.1.25 read; one ocurves for both).
+          ref: v0.1.3
           path: ocurves
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oglyph
-          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.0.12; ovg v0.0.58 needs it).
-          ref: v0.1.0
+          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.1.5, ovg's pin).
+          ref: v0.1.5
           path: oglyph
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          # Pinned like o3d, whose shaders and onimite's it compiles (v0.0.3; o3d v0.0.50 needs it).
-          ref: v0.1.5
+          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.22: every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push, which takes each channel's size from its image; o3d v0.1.9 and ovg v0.1.25 build on it unchanged).
+          ref: v0.1.22
           path: oksl
       - uses: actions/checkout@v4
         with:
+          repository: defnotmid/oplat
+          # Pinned like oksl: the window, input, GPU (Vulkan, Metal) and sound every package draws and plays through (v0.1.10: textures placed in shared blocks that grow as needed; on Metal a submit waits only for the fences it needs and a pass's vertex stage overlaps the pass before it; on Vulkan only the work that touches a window's image waits for it).
+          ref: v0.1.10
+          path: oplat
+      - uses: actions/checkout@v4
+        with:
           repository: defnotmid/oicut
-          # Pinned like ottis: onimite decodes and encodes through oicut v0.0.27: H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; ovg, o3d, odawg and ottis at their pins use nothing it changed since v0.0.16.
-          ref: v0.1.3
+          # Pinned like ottis: onimite decodes and encodes through oicut v0.1.10 (ovg's and o3d's pin): H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; odawg and ottis at their pins build against it.
+          ref: v0.1.10
           path: oicut
       - uses: actions/checkout@v4
         with:
@@ -99,13 +105,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/o3d
-          # Pinned like ottis: o3d is released on its own (v0.0.59).
-          ref: v0.1.4
+          # Pinned like ottis: o3d is released on its own (v0.1.9: custom materials in place of ShaderMaterial, oplat's GPU only).
+          ref: v0.1.9
           path: o3d
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/odawg
-          # Pinned like ottis: odawg is released on its own (v0.0.55: a SIMD sampler kernel, and voice spans merged once per mix for ducking).
+          # Pinned like ottis: odawg is released on its own (v0.1.2: a track whose instrument a lane moves splits into voice groups).
           ref: v0.1.2
           path: odawg
 
@@ -123,17 +129,11 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/$NAME"
           mkdir -p "$stage"
-          # Odin links with -rpath $ORIGIN by default, so the binary loads the
-          # libSDL3.so.0 copied next to it.
           # x86-64-v3 (AVX2: Haswell and later), as ci.sh builds it.
           odin build . -collection:deps=.. -o:speed -microarch:x86-64-v3 -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -out:"$stage/onimite" -extra-linker-flags:"$ONIMITE_LDFLAGS"
           # No native H.264 / H.265 ships (read before strip drops the symbols).
           bash .github/ci.sh no-patents "$stage/onimite"
           strip "$stage/onimite"
-          cp -L "$SDL3_LIB_DIR/libSDL3.so.0" "$stage/"
-          strip --strip-unneeded "$stage/libSDL3.so.0"
-          readelf -d "$stage/onimite" | grep -E 'RUNPATH|RPATH' | grep -F '$ORIGIN'
-          ldd "$stage/onimite" | grep -F "$stage/libSDL3.so.0"
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
@@ -141,32 +141,24 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/$NAME"
           mkdir -p "$stage"
-          # Odin passes its minimum macOS (11.0) to the linker only when it is
-          # given; otherwise the binary needs the runner's SDK version (26).
-          # -no-rpath drops Odin's default @loader_path; the binary gets
-          # exactly one rpath, @executable_path, where libSDL3.0.dylib sits.
-          odin build . -collection:deps=.. -o:speed -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -minimum-os-version:11.0 -no-rpath -out:"$stage/onimite" \
-            -extra-linker-flags:"$ONIMITE_LDFLAGS -Wl,-rpath,@executable_path"
+          # Odin passes its minimum macOS to the linker only when it is given;
+          # otherwise the binary needs the runner's SDK version (26). 15.0 is
+          # oplat's floor (Metal's residency sets, CADisplayLink). -no-rpath
+          # drops Odin's default @loader_path: nothing ships beside the binary.
+          odin build . -collection:deps=.. -o:speed -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -minimum-os-version:15.0 -no-rpath -out:"$stage/onimite" \
+            -extra-linker-flags:"$ONIMITE_LDFLAGS"
           # No native H.264 / H.265 ships (read before strip drops the symbols).
           bash .github/ci.sh no-patents "$stage/onimite"
           strip "$stage/onimite"
-          cp -L "$SDL3_LIB_DIR/libSDL3.0.dylib" "$stage/"
-          strip -x "$stage/libSDL3.0.dylib"
-          otool -D "$stage/libSDL3.0.dylib" | grep -F '@rpath/libSDL3.0.dylib'
-          otool -L "$stage/onimite" | grep -F '@rpath/libSDL3.0.dylib'
           # Lua is static; nothing may point into Homebrew or the CI prefixes.
-          if otool -L "$stage/onimite" | tail -n +2 | grep -Ei 'lua|homebrew|/opt/|/usr/local|onimite-ci'; then
-            echo "::error::onimite links a library outside the system and @rpath"
+          if otool -L "$stage/onimite" | tail -n +2 | grep -Ei 'lua|homebrew|/opt/|/usr/local|onimite-ci|@rpath'; then
+            echo "::error::onimite links a library outside the system"
             exit 1
           fi
-          otool -l "$stage/onimite" | grep -A2 LC_RPATH | grep -F '@executable_path'
-          # The README's "macOS 11+": both binaries must say so.
-          for f in "$stage/onimite" "$stage/libSDL3.0.dylib"; do
-            otool -l "$f" | grep -A4 LC_BUILD_VERSION | grep -E '^ *minos 11\.0$' || { echo "::error::$f does not run on macOS 11"; exit 1; }
-          done
+          # The README's "macOS 15+": the binary must say so.
+          otool -l "$stage/onimite" | grep -A4 LC_BUILD_VERSION | grep -E '^ *minos 15\.0$' || { echo "::error::onimite does not run on macOS 15"; exit 1; }
           # strip invalidates the linker's ad-hoc signature, which arm64
           # requires to run at all; sign-macos replaces it with the real one.
-          codesign --force --sign - "$stage/libSDL3.0.dylib"
           codesign --force --sign - "$stage/onimite"
 
       - name: Build (Windows)
@@ -180,7 +172,7 @@ jobs:
           # Linux and macOS builds of the same source are).
           odin build . -collection:deps=.. -o:speed -microarch:x86-64-v3 -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -out:"$stage/onimite.exe"
           vendor="$(cygpath -u "$ODIN_ROOT")/vendor"
-          cp "$vendor/sdl3/SDL3.dll" "$vendor/lua/5.4/windows/lua54.dll" "$stage/"
+          cp "$vendor/lua/5.4/windows/lua54.dll" "$stage/"
 
       - name: Add licenses
         working-directory: onimite
@@ -309,14 +301,9 @@ jobs:
           </plist>
           PLIST
           plutil -lint "$entitlements"
-          # The library first: the binary's signature covers what it loads.
-          codesign --force --options runtime --timestamp \
-            --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" "$stage/libSDL3.0.dylib"
           codesign --force --options runtime --timestamp --entitlements "$entitlements" \
             --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" "$stage/onimite"
-          for f in "$stage/libSDL3.0.dylib" "$stage/onimite"; do
-            codesign --verify --strict --verbose=2 "$f"
-          done
+          codesign --verify --strict --verbose=2 "$stage/onimite"
           ents=$(codesign -d --entitlements - "$stage/onimite" 2>/dev/null)
           grep -F disable-library-validation <<<"$ents"
           grep -F allow-jit <<<"$ents"
@@ -370,7 +357,6 @@ jobs:
           mkdir -p "$check"
           tar -xzf "dist/$NAME.tar.gz" -C "$check"
           codesign --verify --strict --verbose=2 "$check/$NAME/onimite"
-          codesign --verify --strict --verbose=2 "$check/$NAME/libSDL3.0.dylib"
           "$check/$NAME/onimite" --help > /dev/null
 
       - uses: actions/upload-artifact@v4

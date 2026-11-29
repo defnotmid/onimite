@@ -805,7 +805,7 @@ drawn into the box and composited like an image: transparent where nothing is dr
 `opacity`, under the groups' transforms, masks and blends. Ambient, hemisphere, point,
 directional and spot lights (up to 4 directional/spot PCF shadows), tone mapping and fog,
 `MeshStandardMaterial`, `MeshPhysicalMaterial` (clear coat, sheen, glass), `MeshBasicMaterial`, `MeshToonMaterial`, `LineBasicMaterial` and `PointsMaterial` with
-texture maps from `media/`, custom GLSL ES `ShaderMaterial`s, per-frame `LineGeometry`,
+texture maps from `media/`, custom materials in GLSL ES (3d.md), per-frame `LineGeometry`,
 `LineSegmentsGeometry` and `PointsGeometry` plus `wireframe` and `instances` (`InstancedMesh`),
 glTF, 3MF, OBJ and USD models (in `media/`, including skinned characters, morph targets and
 `KHR_lights_punctual`) at a time of their animation with optional `morphs` and `material`

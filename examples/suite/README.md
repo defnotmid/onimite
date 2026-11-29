@@ -50,7 +50,7 @@ onimite render examples/suite/video.lua -o suite.mp4
 | 0-16 | 0-8.6 | `ignition`, `liftoff` | the world fades up, the script's lines type in, the rocket rises on its ping; the kick, a timpani roll |
 | 16-32 | 8.6-17.1 | `drop` | full warp, the 3D gyroscope springs up inside the spectrum ring, the rocket flies a figure of eight, the portals open on their pings (beats 20 and 24) |
 | 32-48 | 17.1-24.8 | `kaleido` (112 to 140 BPM) | the portals dive into the centre, the kaleidoscope folds the VP9 dancer, the gyroscope and the spectrum ring; the rocket orbits; the violins' stutter before the break |
-| 48-56 | 24.8-29.1 | `break` (back to 112) | the warp settles and the structure draws itself, a box a ping (o3d's lands with the SDL_GPU row on 52, then odawg's and ottis's); ottis says the line, its words lit as they are said |
+| 48-56 | 24.8-29.1 | `break` (back to 112) | the warp settles and the structure draws itself, a box a ping (o3d's lands with the oplat row on 52, then odawg's and ottis's); ottis says the line, its words lit as they are said |
 | 56-72 | 29.1-37.7 | `lockup`, `tail` | "onimite · ovg · oksl · oicut · o3d · odawg · ottis" (a name an eighth, ottis's with the line on its cymbal, 60), "one binary, all Odin, Lua scripts", the structure under it; the last hit on 68 |
 
 The text on screen comes from the seven READMEs. Files: `track.lua` (the

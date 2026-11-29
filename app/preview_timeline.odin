@@ -10,7 +10,6 @@ import render "../render"
 import "../animation"
 import ui "../ui"
 import vg "deps:ovg"
-import sdl "vendor:sdl3"
 
 // The preview's timeline: a time ruler over rows, one per item the worker
 // published (preview_tables.odin), each drawn the way its kind says: the

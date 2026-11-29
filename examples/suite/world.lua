@@ -174,9 +174,9 @@ local function dancer(f, b)
     stroke_dasharray = { 18, 30 }, stroke_dashoffset = -b * 24, opacity = a * 0.8 }
 end
 
--- The suite: onimite over its six libraries, three of them on SDL_GPU.
+-- The suite: onimite over its six libraries, three of them on oplat's GPU.
 -- Every label is from the libraries' READMEs. o3d's box lands with the
--- SDL row, then odawg's and ottis's.
+-- oplat row, then odawg's and ottis's.
 local BOX_W, BOX_H, BOX_GAP = 280, 150, 20
 local function box_x(i) return 70 + (i - 1) * (BOX_W + BOX_GAP) end
 local BOXES = {
@@ -217,13 +217,13 @@ function M.structure(b, x0, y0, s)
         end)
       end
     end
-    -- SDL_GPU under ovg, oksl and o3d; oicut on Vulkan Video or its own codecs
-    local sdl = snap(b - T.BOXES[4])
-    if sdl > 0.001 then
-      group({ opacity = clamp01(sdl), transform = translate(0, (1 - sdl) * 40) }, function()
-        local sdl_w = box_x(4) - BOX_GAP - box_x(1)
-        rect { x = box_x(1), y = 520, w = sdl_w, h = 70, rx = 14, fill = ui.LINE }
-        text { "SDL_GPU · Vulkan / Metal / D3D12", x = box_x(1) + sdl_w / 2, y = 565, align = "center", font = ui.MONO,
+    -- oplat's GPU under ovg, oksl and o3d; oicut on Vulkan Video or its own codecs
+    local plat = snap(b - T.BOXES[4])
+    if plat > 0.001 then
+      group({ opacity = clamp01(plat), transform = translate(0, (1 - plat) * 40) }, function()
+        local plat_w = box_x(4) - BOX_GAP - box_x(1)
+        rect { x = box_x(1), y = 520, w = plat_w, h = 70, rx = 14, fill = ui.LINE }
+        text { "oplat · Vulkan / Metal", x = box_x(1) + plat_w / 2, y = 565, align = "center", font = ui.MONO,
           size = 26, fill = ui.TEXT }
         rect { x = box_x(4), y = 520, w = BOX_W, h = 70, rx = 14, fill = ui.LINE }
         text { "Vulkan Video or native", x = box_x(4) + BOX_W / 2, y = 565, align = "center", font = ui.MONO, size = 20,

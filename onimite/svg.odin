@@ -144,9 +144,6 @@ svg :: proc(ctx: ^Context, s: Svg) {
 		}
 		s.overrides = ovs
 	}
-	if a.doc.uses_blend {
-		ctx.tree.uses_blend = true
-	}
 	tree_add(&ctx.tree, s)
 }
 
@@ -279,12 +276,12 @@ draw_svg :: proc(r: ^Renderer, n: Svg) {
 		return
 	}
 	if opacity < 1 {
-		vg.layer_push(&r.layers, c, {opacity = opacity})
+		vg.layer_push(c, {opacity = opacity})
 	}
 	xf := vg.Transform2D{pic.w / doc.width, 0, 0, pic.h / doc.height, pic.x, pic.y}
-	vgsvg.draw(c, &r.layers, svg_renderer_of(r, a), doc, &a.text, xf, r.svg_overrides[:])
+	vgsvg.draw(c, svg_renderer_of(r, a), doc, &a.text, xf, r.svg_overrides[:])
 	if opacity < 1 {
-		vg.layer_pop(&r.layers, c)
+		vg.layer_pop(c)
 	}
 	for family in a.text.missing {
 		report(&r.ctx, .Warning, {code = .Missing_Font, name = family})

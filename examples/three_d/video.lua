@@ -7,8 +7,8 @@
 -- The camera orbits through `animate`; the cube and the torus spin and the
 -- ball bounces through their transforms (rotation, position), never through
 -- their geometry's parameters: o3d keeps one mesh per set of parameters.
--- Two meshes use custom GLSL ES `ShaderMaterial`s (one displacing vertices
--- along their normals, one animating bands in the fragment shader).
+-- Two meshes use custom materials (GLSL ES: one displacing vertices along
+-- their normals in its `position`, one animating bands in its `surface`).
 -- media/sky.png (generated) lights the scene as an environment map, so the
 -- metal ball has something to reflect; media/checker.png (generated) is the
 -- floor's texture, the floor a flat cylinder. A label lies on the floor:
@@ -19,49 +19,44 @@ local W, H = 1280, 720
 local TAU = 2 * math.pi
 local LABEL = outline { "view3d", font = "Instrument Serif", italic = true, size = 1.1, align = "center", baseline = "middle" }
 
-local WAVE_VERT = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-uniform float uTime;
-uniform float uAmount;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vUv = uv;
-  vec3 p = position + normal * (uAmount * sin(uTime * 3.0 + position.y * 6.0));
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+-- The wave: params, a `position` pushing each vertex out along its normal,
+-- and a `surface` lit from a fixed direction in view space (the normal
+-- turned by the camera's view), as light.
+local WAVE_PARAMS = [[
+float uTime;
+float uAmount;
+vec3 uColor;
+]]
+
+local WAVE_POSITION = [[
+Vertex_Out position(Vertex_In v, Params p) {
+  Vertex_Out o = vertex_out(v);
+  o.position = v.position + v.normal * (p.uAmount * sin(p.uTime * 3.0 + v.position.y * 6.0));
+  return o;
 }
 ]]
 
-local WAVE_FRAG = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-uniform vec3 uColor;
-void main() {
-  float l = 0.35 + 0.65 * max(dot(normalize(vNormal), normalize(vec3(0.4, 0.8, 1.0))), 0.0);
-  gl_FragColor = vec4(uColor * l + vec3(vUv * 0.12, 0.0), 1.0);
+local WAVE_SURFACE = [[
+vec4 surface(Surface_In s, Params p) {
+  vec3 n = normalize(mat3(s.view) * s.normal);
+  float l = 0.35 + 0.65 * max(dot(n, normalize(vec3(0.4, 0.8, 1.0))), 0.0);
+  return vec4(p.uColor * l + vec3(s.uv * 0.12, 0.0), 1.0);
 }
 ]]
 
-local PULSE_VERT = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
+-- The pulse: no `position` (the mesh's own), bands running up its surface.
+local PULSE_PARAMS = [[
+float uTime;
+vec3 uColorA;
+vec3 uColorB;
 ]]
 
-local PULSE_FRAG = [[
-varying vec3 vNormal;
-varying vec2 vUv;
-uniform float uTime;
-uniform vec3 uColorA;
-uniform vec3 uColorB;
-void main() {
-  float band = 0.5 + 0.5 * sin(vUv.y * 18.0 - uTime * 4.0);
-  float l = 0.4 + 0.6 * max(dot(normalize(vNormal), normalize(vec3(0.5, 0.9, 0.6))), 0.0);
-  gl_FragColor = vec4(mix(uColorA, uColorB, band) * l, 1.0);
+local PULSE_SURFACE = [[
+vec4 surface(Surface_In s, Params p) {
+  float band = 0.5 + 0.5 * sin(s.uv.y * 18.0 - p.uTime * 4.0);
+  vec3 n = normalize(mat3(s.view) * s.normal);
+  float l = 0.4 + 0.6 * max(dot(n, normalize(vec3(0.5, 0.9, 0.6))), 0.0);
+  return vec4(mix(p.uColorA, p.uColorB, band) * l, 1.0);
 }
 ]]
 
@@ -103,13 +98,13 @@ video { width = W, height = H, fps = 60, background = "#101218", duration = 6, m
           position = { -0.6, 0.55, -1.9 }, material = { type = "MeshBasicMaterial", color = "#ffd54d" }, cast_shadow = true },
         { geometry = { type = "SphereGeometry", radius = 0.5, width_segments = 48, height_segments = 24 },
           position = { 0.85, 0.5, 1.8 },
-          material = { type = "ShaderMaterial", vertex_shader = WAVE_VERT, fragment_shader = WAVE_FRAG,
-            uniforms = { uTime = t, uColor = "#ff00aa", uAmount = 0.06 } },
+          material = { params = WAVE_PARAMS, position = WAVE_POSITION, surface = WAVE_SURFACE,
+            values = { uTime = t, uColor = "#ff00aa", uAmount = 0.06 } },
           cast_shadow = true },
         { geometry = { type = "CylinderGeometry", radius_top = 0.35, radius_bottom = 0.35, height = 1.1 },
           position = { -1.9, 0.55, -1.2 },
-          material = { type = "ShaderMaterial", vertex_shader = PULSE_VERT, fragment_shader = PULSE_FRAG,
-            uniforms = { uTime = t, uColorA = "#38bdf8", uColorB = "#a855f7" } },
+          material = { params = PULSE_PARAMS, surface = PULSE_SURFACE,
+            values = { uTime = t, uColorA = "#38bdf8", uColorB = "#a855f7" } },
           cast_shadow = true },
       },
     }

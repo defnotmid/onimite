@@ -8,13 +8,14 @@ import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import om "../onimite"
 import platform "../platform"
 import render "../render"
 import script "../script"
 import ui "../ui"
 import odimg "deps:oicut/image"
-import sdl "vendor:sdl3"
+import ogpu "deps:oplat/gpu"
 
 // The fixture's media files, in their order: bad.png (failed), logo.png,
 // music.wav and unused.wav. The row at `at`, the Watch's whole window frames
@@ -108,7 +109,7 @@ row_view :: proc(pv: ^Preview_State, id: View_Id, row: View_Row) -> ^View_Record
 @(private = "file")
 table_has :: proc(pv: ^Preview_State, mb: ^Mailbox, file: u64) {
 	@(static) pixels := [16]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128}
-	append(&mb.images, Image_Shown{file, {texture = (^sdl.GPUTexture)(uintptr(8)), size = {2, 2}}})
+	append(&mb.images, Image_Shown{file, {texture = ogpu.Texture(8), size = {2, 2}}})
 	append(&mb.image_pixels, pixels[:])
 	mb.images_seq += 1
 	images_take(pv, mb)
@@ -897,7 +898,7 @@ test_image_view_in_a_tab :: proc(t: ^testing.T) {
 	tp.p.frame_dt = 1
 	file := u64(77)
 	pixels := []u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128}
-	append(&mb.images, Image_Shown{file, {texture = (^sdl.GPUTexture)(uintptr(8)), size = {2, 2}}})
+	append(&mb.images, Image_Shown{file, {texture = ogpu.Texture(8), size = {2, 2}}})
 	append(&mb.image_pixels, pixels)
 	mb.images_seq += 1
 	images_take(pv, &mb)
@@ -1204,7 +1205,8 @@ test_sound_view_plays_alone :: proc(t: ^testing.T) {
 	app := &tp.app
 	pv := &app.preview
 	pv.audio = &a
-	pv.audio_stream = (^sdl.AudioStream)(uintptr(8)) // (a name: nothing opens it in a test)
+	named: Audio_Out // (a name: nothing opens it in a test)
+	pv.audio_stream = &named
 	defer {pv.audio, pv.audio_stream = nil, nil}
 	tp.p.frame_dt = 1
 	ws := &pv.workspace
@@ -1470,13 +1472,11 @@ test_worker_lets_go_through_the_table :: proc(t: ^testing.T) {
 		pictures = &pictures,
 	}
 	defer delete(w.image_retired)
-	// (Never a real texture: it mustn't reach SDL here, and a release would.)
-	texture := (^sdl.GPUTexture)(uintptr(0x1000))
-	append(&w.image_retired, render.Picture{texture = texture})
+	// (A software picture: with no device there is no texture to let go of.)
+	append(&w.image_retired, render.Picture{key = 3, size = {2, 2}})
 	images_retired_release(&w)
 	testing.expect_value(t, len(w.image_retired), 0)
-	testing.expect_value(t, len(mb.retired.textures), 1)
-	clear(&mb.retired.textures)
+	testing.expect(t, len(pictures.ops) == 1 && pictures.ops[0].key == 3, "the window's thread lets it go")
 }
 
 @(test)
@@ -1513,7 +1513,7 @@ test_pictures_share_their_camera :: proc(t: ^testing.T) {
 	pv := &app.preview
 	ws := &pv.workspace
 	tp.p.frame_dt = 1
-	pv.video_picture, pv.video_size = {texture = (^sdl.GPUTexture)(uintptr(8)), size = {1280, 720}}, {1280, 720}
+	pv.video_picture, pv.video_size = {texture = ogpu.Texture(8), size = {1280, 720}}, {1280, 720}
 	defer pv.video_picture = {}
 	for _ in 0 ..< 3 do test_frame(&tp)
 	id := workspace_find(ws, .Video)
@@ -1812,11 +1812,18 @@ test_worker_plays_a_file_alone :: proc(t: ^testing.T) {
 // A seek, or a pause, drops what is queued, so it is heard at once.
 @(test)
 test_feeder_keeps_the_stream_filled :: proc(t: ^testing.T) {
-	spec := sdl.AudioSpec{format = .F32, channels = 2, freq = om.MIX_RATE}
-	stream := sdl.CreateAudioStream(&spec, &spec)
-	testing.expect(t, stream != nil)
-	if stream == nil do return
-	defer sdl.DestroyAudioStream(stream)
+	queue: [dynamic]f32
+	defer delete(queue)
+	out := Audio_Out{queue = &queue}
+	// The device, playing a block from the front (under the feeder's lock,
+	// as a device takes from its buffer apart from the feeder).
+	play :: proc(a: ^Audio_Shared, queue: ^[dynamic]f32, into: []f32) -> int {
+		sync.guard(&a.lock)
+		n := min(len(into), len(queue))
+		copy(into, queue[:n])
+		remove_range(queue, 0, n)
+		return n
+	}
 	a: Audio_Shared
 	defer audio_shared_destroy(&a)
 	frames := 4 * om.MIX_RATE
@@ -1829,46 +1836,47 @@ test_feeder_keeps_the_stream_filled :: proc(t: ^testing.T) {
 	audio_set_gain(&a, 1)
 	audio_set_state(&a, true, false, false)
 	a.device_frames = 512
-	FRAME :: 2 * size_of(f32)
-	target := int(a.device_frames) + AUDIO_CHUNK / 2
-	queued :: proc(s: ^sdl.AudioStream) -> int {return int(sdl.GetAudioStreamQueued(s)) / FRAME}
-	wait_for :: proc(s: ^sdl.AudioStream, want: int) -> bool {
+	target := int(a.device_frames)
+	queued :: proc(a: ^Audio_Shared, out: ^Audio_Out) -> int {
+		sync.guard(&a.lock)
+		return audio_out_queued(out)
+	}
+	wait_for :: proc(a: ^Audio_Shared, out: ^Audio_Out, want: int) -> bool {
 		for _ in 0 ..< 400 {
-			if queued(s) >= want do return true
+			if queued(a, out) >= want do return true
 			thread.yield()
 			time_sleep_ms(1)
 		}
 		return false
 	}
 
-	a.feeder = thread.create_and_start_with_poly_data2(&a, stream, audio_feed)
-	testing.expect(t, wait_for(stream, target), "filled to the device's buffer and a block")
+	a.feeder = thread.create_and_start_with_poly_data2(&a, &out, audio_feed)
+	testing.expect(t, wait_for(&a, &out, target), "filled to the device's buffer")
 	// The device takes some: the feeder puts it back, from the mix.
-	out := make([]f32, 1000 * 2)
-	defer delete(out)
-	got := sdl.GetAudioStreamData(stream, raw_data(out), i32(len(out) * size_of(f32)))
-	testing.expect_value(t, int(got), len(out) * size_of(f32))
-	testing.expect(t, out[0] == 0.5 && out[1] == -0.5)
-	testing.expect(t, wait_for(stream, target), "topped up again")
+	played := make([]f32, 300 * 2)
+	defer delete(played)
+	testing.expect_value(t, play(&a, &queue, played), len(played))
+	testing.expect(t, played[0] == 0.5 && played[1] == -0.5)
+	testing.expect(t, wait_for(&a, &out, target), "topped up again")
 	before := sync.atomic_load(&a.fed)
-	testing.expect(t, before >= i64(target + 1000))
+	testing.expect(t, before >= i64(target + 300))
 
 	// A seek drops what was queued: what is queued after it is from there.
 	sync.mutex_lock(&a.lock)
 	audio_seek(&a, i64(2 * om.MIX_RATE))
-	audio_step(&a, stream, 0)
-	testing.expect_value(t, queued(stream), 0)
+	audio_step(&a, &out, 0)
+	testing.expect_value(t, audio_out_queued(&out), 0)
 	testing.expect_value(t, a.position, i64(2 * om.MIX_RATE))
 	sync.mutex_unlock(&a.lock)
-	testing.expect(t, wait_for(stream, target), "filled from the seek")
+	testing.expect(t, wait_for(&a, &out, target), "filled from the seek")
 	heard, _, _ := audio_position(&a)
 	testing.expect(t, heard >= i64(2 * om.MIX_RATE), "heard from the seek")
 
 	// A pause drops it too.
 	audio_set_state(&a, false, false, false)
 	sync.mutex_lock(&a.lock)
-	audio_step(&a, stream, 0)
-	testing.expect_value(t, queued(stream), 0)
+	audio_step(&a, &out, 0)
+	testing.expect_value(t, audio_out_queued(&out), 0)
 	sync.mutex_unlock(&a.lock)
 
 	audio_close(&a, nil)
@@ -1877,7 +1885,7 @@ test_feeder_keeps_the_stream_filled :: proc(t: ^testing.T) {
 
 @(private = "file")
 time_sleep_ms :: proc(ms: int) {
-	sdl.Delay(u32(ms))
+	time.sleep(time.Duration(ms) * time.Millisecond)
 }
 
 // The file through the audio thread's own callback: from where it is asked to its
@@ -1892,11 +1900,9 @@ test_file_plays_to_its_end :: proc(t: ^testing.T) {
 	defer test_preview_destroy(&tp)
 	app := &tp.app
 	pv := &app.preview
-	spec := sdl.AudioSpec{format = .F32, channels = 2, freq = om.MIX_RATE}
-	stream := sdl.CreateAudioStream(&spec, &spec)
-	testing.expect(t, stream != nil)
-	if stream == nil do return
-	defer sdl.DestroyAudioStream(stream)
+	queue: [dynamic]f32
+	defer delete(queue)
+	stream := &Audio_Out{queue = &queue}
 	a: Audio_Shared
 	defer audio_shared_destroy(&a)
 	pv.volume = 1
@@ -1917,10 +1923,11 @@ test_file_plays_to_its_end :: proc(t: ^testing.T) {
 	defer delete(heard)
 	// A block of the feeder's: what it hands over, drained at once as the
 	// device would, so the heard position is the fed one.
-	request :: proc(a: ^Audio_Shared, stream: ^sdl.AudioStream, out: []f32) {
+	request :: proc(a: ^Audio_Shared, stream: ^Audio_Out, out: []f32) {
 		audio_step(a, stream, len(out) / 2)
-		got := sdl.GetAudioStreamData(stream, raw_data(out), i32(len(out) * size_of(f32)))
-		assert(int(got) == len(out) * size_of(f32))
+		assert(len(stream.queue) == len(out))
+		copy(out, stream.queue[:])
+		clear(stream.queue)
 	}
 
 	// (the device runs from before anything is asked)

@@ -68,32 +68,34 @@ To install by hand instead, download the archive for your platform from
   tested only in CI; a CPU with AVX2, as on Linux)
 - `SHA256SUMS` to check them: `sha256sum -c --ignore-missing SHA256SUMS`
 
-Each unpacks to `onimite-vX.Y.Z-<platform>/` with the binary and the SDL3 library next to
-it (no system SDL3 needed; on Windows `lua54.dll` too). Keep them together, and put the directory on your `PATH`
+Each unpacks to `onimite-vX.Y.Z-<platform>/` with the binary (on Windows `lua54.dll` next to
+it; keep them together). macOS needs 15 or later; on Linux the preview window needs a Wayland
+session (no X11), and the GPU the system's Vulkan loader. Put the directory on your `PATH`
 (or call `onimite` by its full path). Check it with `onimite --help`.
 
 ### From source
 
-onimite is built with the [Odin](https://odin-lang.org) compiler from eight sibling
+onimite is built with the [Odin](https://odin-lang.org) compiler from nine sibling
 repositories (the build's `deps` collection is their parent directory):
 
 ```bash
 git clone https://github.com/defnotmid/onimite
-git clone https://github.com/defnotmid/ovg     # 2D vector canvas: software + SDL_GPU (Vulkan / Metal / Direct3D 12)
+git clone https://github.com/defnotmid/ovg     # 2D vector canvas: software + GPU on oplat (Vulkan / Metal)
 git clone https://github.com/defnotmid/oglyph  # fonts and OpenType text shaping (ovg draws text through it)
 git clone https://github.com/defnotmid/ocurves # curve geometry: contours, exact pixel coverage, booleans (ovg and o3d keep their shapes in it)
 git clone https://github.com/defnotmid/oksl    # shader compiler: SkSL, Shadertoy and GLSL to SPIR-V, MSL, CPU
+git clone https://github.com/defnotmid/oplat   # the window, input, GPU (Vulkan 1.3, Metal 3) and sound
 git clone https://github.com/defnotmid/oicut   # every image, sound and clip decoder, and the MP4 encoder
 git clone https://github.com/defnotmid/odawg   # songs and the mix in Tone.js's vocabulary, loudness, onsets, spectra
 git clone https://github.com/defnotmid/ottis   # text to speech with word timings (say)
-git clone https://github.com/defnotmid/o3d     # 3D in three.js's vocabulary: SDL_GPU + software, glTF 2.0 (skins, morphs) + 3MF + OBJ + USD
+git clone https://github.com/defnotmid/o3d     # 3D in three.js's vocabulary: GPU on oplat + software, glTF 2.0 (skins, morphs) + 3MF + OBJ + USD
 cd onimite
 mkdir -p build
 odin build . -collection:deps=.. -o:speed -out:build/onimite
 ```
 
-Lua 5.4 and SDL3 come through Odin's `vendor:` packages; Odin ships the SDL3 library
-for Windows, Linux and macOS link the system one (`pacman -S sdl3`, `apt install libsdl3-dev`, `brew install sdl3`), and Linux links libcurl (`apt install libcurl4-openssl-dev`). Odin's Linux release ships
+Lua 5.4 comes through Odin's `vendor:` packages (macOS: `brew install lua@5.4`), and Linux links
+libcurl (`apt install libcurl4-openssl-dev`). Odin's Linux release ships
 a vendor C library (Box2D) as source to build once (the
 onimite README, "Build"); macOS needs a few extra steps (the README, "macOS"). Use `-o:speed`: unoptimized builds are many times slower.
 If `build/onimite` already exists and no `.odin` file is newer, skip the build.
@@ -167,8 +169,8 @@ The examples in the onimite repository are working patterns to read and borrow f
 | `examples/captions_demo` | word-level TikTok captions from a Whisper-style JSON: `captions{}` with a sliding box and a colour pop, `max_duration` / `combine_ms` paging, an Afrobeats song under it (Karoryfer's guitar SFZ through `sources`, an 808 groove, FM keys, a VSCO flute) |
 | `examples/lottie_demo` | `lottie{}`: After Effects (Lottie) animations at the scene clock, a speed / offset, a script-picked frame, a per-layer override; `lottie_info` |
 | `examples/svg_demo` | `svg{}` with per-id overrides (a flapping bird) |
-| `examples/three_d` | `view3d{}`: a 3D scene in three.js's terms (an orbiting camera, a shadow-casting light, standard, metal, basic and custom `ShaderMaterial` meshes, a textured floor, a generated sky as the environment, a transparent outline label on the floor drawn from its curves) under a 2D title card |
-| `examples/fox` | a downloaded, skinned glTF model (the Khronos Fox) playing its clips under an orbiting camera, then a `ShaderMaterial` override on the whole model |
+| `examples/three_d` | `view3d{}`: a 3D scene in three.js's terms (an orbiting camera, a shadow-casting light, standard, metal, basic and custom-material meshes, a textured floor, a generated sky as the environment, a transparent outline label on the floor drawn from its curves) under a 2D title card |
+| `examples/fox` | a downloaded, skinned glTF model (the Khronos Fox) playing its clips under an orbiting camera, then a custom material override on the whole model |
 | `examples/pip_demo` | Pip, the mascot (`examples/common/pip.lua`): a pixel-art SVG whose `display="none"` parts (blink, moods, spark frames) are swapped with `visible` overrides, a squash on the beat |
 | `examples/transitions` | every `transition` kind between scenes (`scene{ transition = ... }`), `stagger`, `loop`, `sequence` |
 | `examples/physics3d_demo` | 3D rigid bodies: `physics3d{}` at load, a wrecking ball on a rod knocking down a block tower, a kinematic sweeper, bouncing orbs drawn with `physics3d_instances`; a ragdoll down a staircase (ball joints with `cone`/`twist` limits along each limb, hinges with `limit` at knees and elbows); ragdoll letters (ONIMITE in stick strokes, a body per stroke, ball joints with soft `hertz` springs where strokes touch, so each letter holds its shape but flops down the stairs); `sound{}` effects placed on `sim.contacts` (thinned by speed and spacing) |
@@ -296,8 +298,8 @@ even (1080x1350 at half is 540x676). `--codec h264|h265|av1|vp9`, `--qp N`
 (1 best .. 51; default 23, the same scale for every codec), `--native` and `--slices N` (oicut's own encoder instead of the system's, and its
 H.264 slices: only in a build with `-define:OICUT_PATENTED=true`; a release refuses them before
 loading the script), `--software` (draw on the CPU; a machine without a GPU draws there anyway, renders and the
-preview window alike, and says so on stderr: Windows uses Direct3D 12 where no Vulkan driver is
-installed, never Microsoft's software adapter), `--scale S`,
+preview window alike, and says so on stderr; so does one whose only Vulkan device is a CPU
+implementation of it, lavapipe or SwiftShader), `--scale S`,
 `--threads N` (default one per core: a quarter render songs, audio and `say()` lines, the
 rest frames; 1: everything on one thread; output does not depend on it).
 `-o x.webm` (or `--codec vp9`, whose default output is `out.webm`) writes a WebM: VP9 through
@@ -404,7 +406,7 @@ the mark under the playhead (the marks file beside the script, `show marks`) ·
 Up/L, Down/H volume · Ctrl+Down/Ctrl+H mute · Shift+L loop · =/- zoom the timeline, Ctrl+0
 fit it · Z fit the focused picture, or else the video, in its panel · T hide timeline · F or Ctrl+Enter fullscreen · D/I the Watch on problems/media · N/Shift+N
 next/previous row with a warning or error · Ctrl+P go to a scene, cue, problem or mark (type to
-filter, Up/Down, Enter) · Ctrl+F or / in a Watch's panel (click it first) opens or shuts its filter row (Enter keeps the filter, Esc clears it) · R reload · Ctrl+O open a script · Esc closes the list or a
+filter, Up/Down, Enter) · Ctrl+F or / in a Watch's panel (click it first) opens or shuts its filter row (Enter keeps the filter, Esc clears it) · R reload · drop a `.lua` file on the window to open it · Esc closes the list or a
 Watch's filter · Q close. Keys take exactly the modifiers listed and repeat while held.
 Click or drag the timeline to scrub; once zoomed, it stops following the playhead when you
 scroll it, and its Follow button brings it back. Over the video or an image's tab, the wheel zooms around the

@@ -383,10 +383,9 @@ stack_use :: proc(s: ^Stack($T), fallback: T) -> T {
 // One State per window/UI surface. Threaded explicitly to every proc.
 State :: struct {
 	canvas:             ^vg.Canvas, // what the frame is drawn on (draw.odin)
-	// Where the frame is drawn (the app's frame image; nil, the screen) and
-	// its layers, which a backdrop blur reads (ovg's layer_backdrop_blur).
+	// Where the frame is drawn (the app's frame image; nil, the screen),
+	// which a backdrop blur reads (ovg's layer_backdrop_blur).
 	target:             vg.Render_Target,
-	layers:             vg.Layer_Stack,
 	path:               vg.Path, // scratch for what draw builds
 	p:                  ^platform.Platform,
 	font:               ^render.Font,
@@ -554,7 +553,6 @@ destroy :: proc(s: ^State) {
 	for &a in s.build_arenas do virtual.arena_destroy(&a)
 	delete(s.parent_stack)
 	delete(s.drag_data)
-	if s.canvas != nil do vg.layer_stack_destroy(&s.layers, s.canvas)
 	vg.path_destroy(&s.path)
 	for _, &icon in s.icons do vg.shape_destroy(&icon)
 	delete(s.icons)

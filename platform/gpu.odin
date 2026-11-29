@@ -1,37 +1,44 @@
 package platform
 
-import sdl "vendor:sdl3"
+import "core:sync"
+import gpu "deps:oplat/gpu"
 
-// The SDL_GPU device onimite draws with, the window's and a render's:
-// Vulkan (SPIR-V) or Metal (MSL), and Direct3D 12 (DXBC) only where neither
-// opens and the adapter is hardware. SDL tries Direct3D 12 before Vulkan,
-// so DXBC is asked for only when SDL finds no driver for SPIR-V and MSL:
-// Windows takes Direct3D 12 where no Vulkan driver is installed (or with
-// SDL_GPU_DRIVER=direct3d12). A machine whose only adapter is Microsoft's
-// software rasterizer (WARP) gets no device, and onimite draws on the CPU,
-// several times faster than WARP. Nil when no device opens (SDL_GetError
-// says why); SDL's video subsystem must be up.
-gpu_device_create :: proc(debug: bool) -> ^sdl.GPUDevice {
-	props := sdl.CreateProperties()
-	defer sdl.DestroyProperties(props)
-	_ = sdl.SetBooleanProperty(props, sdl.PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true)
-	_ = sdl.SetBooleanProperty(props, sdl.PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true)
-	_ = sdl.SetBooleanProperty(props, sdl.PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug)
-	if !sdl.GPUSupportsProperties(props) && d3d12_on_hardware() {
-		_ = sdl.SetBooleanProperty(props, sdl.PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN, true)
-	}
-	return sdl.CreateGPUDeviceWithProperties(props)
+// The GPU device onimite draws with, a render's and the window's: oplat's
+// gpu/ on Vulkan 1.3, or Metal 3 on macOS. gpu/ allows one Device per
+// process, so every renderer, the encoder and the preview share this one,
+// opened the first time any of them asks. A CPU implementation of the API
+// (lavapipe, SwiftShader) is no device here: onimite's own CPU renderer
+// draws several times faster than one.
+@(private = "file")
+g_gpu: struct {
+	lock:   sync.Mutex,
+	tried:  bool,
+	device: gpu.Device,
+	// Why none opened (its words, static).
+	why:    string,
 }
 
-// A device for drawing without a window, without SDL's validation: SDL's
-// video subsystem started if nothing started it, on its offscreen driver
-// where no display is (macOS's Metal needs its usual driver).
-gpu_device_headless :: proc() -> ^sdl.GPUDevice {
-	if .VIDEO not_in sdl.WasInit({.VIDEO}) && !sdl.Init({.VIDEO}) {
-		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
-		if !sdl.Init({.VIDEO}) {
-			return nil
+// The process's device, nil when none opens (`why` says what failed).
+gpu_device :: proc(debug := false) -> (d: ^gpu.Device, why: string) {
+	sync.guard(&g_gpu.lock)
+	if !g_gpu.tried {
+		g_gpu.tried = true
+		if err := gpu.device_init(&g_gpu.device, {debug = debug}); err != .None {
+			g_gpu.why = "no Vulkan 1.3 device" when ODIN_OS != .Darwin else "no Metal 3 device"
+		} else if g_gpu.device.software {
+			gpu.device_destroy(&g_gpu.device)
+			g_gpu.why = "the only device is a CPU implementation of the API"
 		}
 	}
-	return gpu_device_create(false)
+	if g_gpu.why != "" do return nil, g_gpu.why
+	return &g_gpu.device, ""
+}
+
+// Closes the process's device, once everything drawing on it is gone.
+gpu_device_shutdown :: proc() {
+	sync.guard(&g_gpu.lock)
+	if g_gpu.tried && g_gpu.why == "" {
+		gpu.device_destroy(&g_gpu.device)
+	}
+	g_gpu = {}
 }

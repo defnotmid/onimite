@@ -2,8 +2,8 @@
 
 A downloaded glTF model in `view3d{}`: the Khronos sample Fox, skinned, playing
 its three clips (Survey, Walk, Run) while the camera orbits, then running again
-with a `ShaderMaterial` override on the whole model (iridescent stripes and a
-swell along the normals, on the skinned pose). 60 fps, 13.4 s.
+with a custom material override on the whole model (iridescent stripes, and a
+swell out from the body's middle on the skinned pose). 60 fps, 13.4 s.
 
 ```sh
 onimite preview examples/fox/video.lua

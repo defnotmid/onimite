@@ -13,13 +13,12 @@ import enc "../encode"
 import render "../render"
 import script "../script"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
-import o3d_gpu "deps:o3d/sdlgpu"
-import sdl "vendor:sdl3"
+import vgg "deps:ovg/gpu"
+import ogpu "deps:oplat/gpu"
 
 // The preview's render worker: one thread owning the Lua state, the media,
-// the onimite renderer and the ovg canvas (SDL_GPU on the window's
-// device, or the CPU). It renders the latest requested frame into one of
+// the onimite renderer and the ovg canvas (on the process's GPU device,
+// the window's too, or the CPU). It renders the latest requested frame into one of
 // three offscreen pictures (render.Picture: textures on the window's device,
 // or with none software pictures) and publishes it; the UI thread draws the
 // newest published picture and never waits on Lua or a fence.
@@ -121,11 +120,6 @@ Mailbox :: struct {
 	marks:            [dynamic]Mark,
 	marks_seq:        u64,
 
-	// The textures and buffers the worker has let go of (ovg's and o3d's too,
-	// which push here themselves), given back by the UI: preview_retired_release.
-	retired:          vgsdl.Retired,
-	retired3d:        o3d_gpu.Retired,
-
 	// Published by the worker.
 	published_seq:    u64,
 	slot:             int, // index of the newest finished frame's picture (-1: none yet)
@@ -178,21 +172,7 @@ Mailbox :: struct {
 	clips_landed:     bool,
 }
 
-// Gives back what the worker let go of, on the thread that presents, after
-// its present, every window frame. A release frees the object's container
-// at once, under a lock the defragmenter in SDL's presenting submit doesn't
-// hold while it writes to that container, so no other thread may release
-// while this one presents (as RAD's r_tex2d_release only queues and its
-// r_end_frame frees).
-@(private)
-preview_retired_release :: proc(device: ^sdl.GPUDevice, mb: ^Mailbox) {
-	vgsdl.retired_release(device, &mb.retired)
-	o3d_gpu.retired_release(device, &mb.retired3d)
-}
-
 mailbox_destroy :: proc(mb: ^Mailbox) {
-	vgsdl.retired_destroy(&mb.retired)
-	o3d_gpu.retired_destroy(&mb.retired3d)
 	preview_timeline_destroy(&mb.timeline)
 	script.failure_destroy(&mb.reload_failure)
 	delete(mb.device_name)
@@ -226,7 +206,7 @@ Thumb_Entry :: struct {
 Render_Worker :: struct {
 	mb:             ^Mailbox,
 	audio:          ^Audio_Shared,
-	device:         ^sdl.GPUDevice,
+	device:         ^ogpu.Device,
 	// The window's pictures, which the worker draws its frames into.
 	pictures:       ^render.Pictures,
 	software:       bool,
@@ -256,7 +236,7 @@ Render_Worker :: struct {
 	media:          ^om.Media,
 	renderer:       om.Renderer,
 	renderer_ok:    bool,
-	gpu:            vgsdl.SDL_Backend,
+	gpu:            vgg.Gpu_Backend,
 	gpu_ok:         bool,
 	// The GPU both renderers' 3D layers render on (on the window's device).
 	gpu3d:          om.View3d_Gpu,
@@ -314,7 +294,7 @@ Render_Worker :: struct {
 	// that become free once the UI has taken the current one.
 	thumb:          om.Renderer,
 	thumb_ok:       bool,
-	thumb_gpu:      vgsdl.SDL_Backend,
+	thumb_gpu:      vgg.Gpu_Backend,
 	thumb_gpu_ok:   bool,
 	thumb_gpu3d:    om.View3d_Gpu,
 	thumbs:         [dynamic]Thumb_Entry,
@@ -748,7 +728,7 @@ worker_idle_ready :: proc(w: ^Render_Worker) -> (ready: bool, retry: time.Durati
 		}
 		if len(w.band_retired) > 0 {
 			for t in w.band_retired {
-				render.picture_retire(w.pictures, &w.mb.retired, t)
+				render.picture_retire(w.pictures, t)
 			}
 			clear(&w.band_retired)
 		}
@@ -1032,7 +1012,7 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 		thumb_size := [2]u32{u32(f32(v.width) * thumb_scale + 0.5), u32(f32(v.height) * thumb_scale + 0.5)}
 		if thumb_size != w.thumb_size {
 			for t in w.thumb_free {
-				render.picture_retire(w.pictures, &w.mb.retired, t)
+				render.picture_retire(w.pictures, t)
 			}
 			clear(&w.thumb_free)
 			append(&w.band_retired, ..w.thumb_retired[:])
@@ -1108,9 +1088,9 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 // The GPU canvas backend for a renderer: `b` initialised on the window's
 // device on first use (nil: draw on the CPU).
 @(private = "file")
-worker_backend :: proc(w: ^Render_Worker, b: ^vgsdl.SDL_Backend, ok: ^bool) -> Maybe(vg.Backend) {
+worker_backend :: proc(w: ^Render_Worker, b: ^vgg.Gpu_Backend, ok: ^bool) -> Maybe(vg.Backend) {
 	if !w.software && !ok^ {
-		if err := vgsdl.init(b, w.device, retired = &w.mb.retired); err != nil {
+		if err := vgg.init(b, w.device); err != nil {
 			warn("no GPU canvas in the preview (%v), drawing on the CPU", err)
 			w.software = true
 		} else {
@@ -1118,7 +1098,7 @@ worker_backend :: proc(w: ^Render_Worker, b: ^vgsdl.SDL_Backend, ok: ^bool) -> M
 		}
 	}
 	if ok^ && !w.software {
-		return vgsdl.backend(b)
+		return vgg.backend(b)
 	}
 	return nil
 }
@@ -1147,16 +1127,14 @@ worker_renderer :: proc(w: ^Render_Worker, scale: f32) -> ^om.Renderer {
 // Renderer `r` for the script at `scale`, drawing with `gpu` (set up on
 // first use) or on the CPU, on the worker's pool.
 @(private = "file")
-renderer_open :: proc(w: ^Render_Worker, r: ^om.Renderer, gpu: ^vgsdl.SDL_Backend, gpu_ok: ^bool, gpu3d: ^om.View3d_Gpu, scale: f32) -> bool {
+renderer_open :: proc(w: ^Render_Worker, r: ^om.Renderer, gpu: ^vgg.Gpu_Backend, gpu_ok: ^bool, gpu3d: ^om.View3d_Gpu, scale: f32) -> bool {
 	backend := worker_backend(w, gpu, gpu_ok)
 	if om.renderer_init(r, &w.script.video, w.media, scale, backend) != nil {
 		return false
 	}
 	if backend != nil {
-		gpu3d.device, gpu3d.retired = w.device, &w.mb.retired3d
+		gpu3d.device = w.device
 		r.gpu3d = gpu3d
-		// The scripts' shaders compile to the window device's code.
-		om.media_gpu_formats(w.media, gpu.shader_format)
 	}
 	r.pool = w.pool
 	return true
@@ -1176,8 +1154,9 @@ draw_into :: proc(w: ^Render_Worker, r: ^om.Renderer, gpu_ok: bool, frame: int, 
 		pixels := om.render_frame(r, frame)
 		render.picture_write(w.pictures, pic, pixels, {0, 0, size.x, size.y}, wait = true)
 	} else {
-		out := vgsdl.Output{texture = pic.texture, format = .R8G8B8A8_UNORM, width = size.x, height = size.y}
-		om.render_frame(r, frame, vgsdl.output(&out), readback = false)
+		// (ovg records and submits it, done before the frame is published)
+		out := vgg.Output{texture = pic.texture, format = .RGBA8_Unorm, width = size.x, height = size.y}
+		om.render_frame(r, frame, vgg.output(&out), readback = false)
 	}
 	return frame
 }
@@ -1209,7 +1188,7 @@ worker_render :: proc(w: ^Render_Worker, req: Render_Request) {
 	size := [2]u32{r.width, r.height}
 	s := &w.slots[slot]
 	if s^ == {} || s.size != size {
-		render.picture_retire(w.pictures, &w.mb.retired, s^)
+		render.picture_retire(w.pictures, s^)
 		s^ = render.picture_make(w.pictures, size, target = true)
 	}
 	began := time.tick_now()
@@ -1399,7 +1378,7 @@ worker_release :: proc(w: ^Render_Worker) {
 	}
 	delete(w.clips_retired)
 	if w.device != nil {
-		_ = sdl.WaitForGPUIdle(w.device)
+		_ = ogpu.wait(w.device, ogpu.submitted(w.device))
 	}
 	if w.renderer_ok {
 		om.renderer_destroy(&w.renderer)
@@ -1410,30 +1389,30 @@ worker_release :: proc(w: ^Render_Worker) {
 	om.view3d_gpu_destroy(&w.gpu3d)
 	om.view3d_gpu_destroy(&w.thumb_gpu3d)
 	if w.gpu_ok {
-		vgsdl.destroy(&w.gpu)
+		vgg.destroy(&w.gpu)
 	}
 	if w.thumb_gpu_ok {
-		vgsdl.destroy(&w.thumb_gpu)
+		vgg.destroy(&w.thumb_gpu)
 	}
 	thumb_clips_release(w)
 	for &s in w.slots {
-		render.picture_retire(w.pictures, &w.mb.retired, s)
+		render.picture_retire(w.pictures, s)
 		s = {}
 	}
 	for t in w.thumbs {
-		render.picture_retire(w.pictures, &w.mb.retired, t.picture)
+		render.picture_retire(w.pictures, t.picture)
 	}
 	for t in w.thumb_free {
-		render.picture_retire(w.pictures, &w.mb.retired, t)
+		render.picture_retire(w.pictures, t)
 	}
 	for t in w.thumb_retired {
-		render.picture_retire(w.pictures, &w.mb.retired, t)
+		render.picture_retire(w.pictures, t)
 	}
 	for t in w.band_retired {
-		render.picture_retire(w.pictures, &w.mb.retired, t)
+		render.picture_retire(w.pictures, t)
 	}
 	for v in w.band_views {
-		render.picture_retire(w.pictures, &w.mb.retired, v.texture.picture)
+		render.picture_retire(w.pictures, v.texture.picture)
 		delete(v.levels)
 		delete(v.drawn)
 	}

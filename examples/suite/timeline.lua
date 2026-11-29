@@ -29,8 +29,8 @@ T.PORTALS = hits("blips", "drop")
 T.KALEIDO = B("kaleido")
 T.GLITCH = hits("glitch", "kaleido")[1]
 -- The break: kick out, the suite's structure draws itself, unwarped, a box
--- a blip (ovg, oksl, oicut, SDL3 under onimite; o3d's box lands with the
--- SDL3 row, then odawg's and ottis's), while ottis says the line.
+-- a blip (ovg, oksl, oicut, oplat under onimite; o3d's box lands with the
+-- oplat row, then odawg's and ottis's), while ottis says the line.
 T.BREAK = B("break")
 T.BOXES = hits("blips", "break")
 T.O3D_BOX = T.BOXES[4]

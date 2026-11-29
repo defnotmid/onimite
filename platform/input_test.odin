@@ -1,17 +1,23 @@
 package platform
 
 import "core:testing"
-import sdl "vendor:sdl3"
+import win "deps:oplat/window"
 
+// Events' positions are window/'s logical pixels, scaled to framebuffer
+// pixels by the window's scale, not by the user's UI scale.
 @(test)
-test_pointer_pixel_density_is_independent_of_ui_scale :: proc(t: ^testing.T) {
+test_pointer_pixels_follow_the_window_scale :: proc(t: ^testing.T) {
 	p := Platform {
 		pixel_density = 1,
 		dpi_scale     = 2,
 	}
-	testing.expect_value(t, window_to_pixels(&p, {100, 50}), [2]f32{100, 50})
+	defer delete(p.input.events)
+	ev := win.Event{kind = .Mouse_Move, x = 100, y = 50}
+	input_event(&p, &ev)
+	testing.expect_value(t, p.input.mouse, [2]f32{100, 50})
 	p.pixel_density, p.dpi_scale = 1.6, 1.6
-	testing.expect_value(t, window_to_pixels(&p, {100, 50}), [2]f32{160, 80})
+	input_event(&p, &ev)
+	testing.expect_value(t, p.input.mouse, [2]f32{160, 80})
 }
 
 @(test)
@@ -33,20 +39,32 @@ test_frame_input_changed_ignores_transport_only_events :: proc(t: ^testing.T) {
 	delete(p.input.events)
 }
 
-// Every key the set names maps from its scancode and back.
+// Each key window/ names maps to at most one Key, and every Key but F13 to
+// F24 (which window/ doesn't name) comes from one of window/'s keys.
 @(test)
-test_key_scancodes_round_trip :: proc(t: ^testing.T) {
-	for code, k in key_scancodes {
-		if k == .None do continue
-		testing.expect_value(t, key_of_scancode(code), k)
+test_keys_map_one_to_one :: proc(t: ^testing.T) {
+	key_of := KEY_OF
+	seen: [Key]int
+	for k in key_of do seen[k] += 1
+	for n, k in seen {
+		#partial switch k {
+		case .None:
+		case .F13 ..= .F24:
+			testing.expect_value(t, n, 0)
+		case .Enter:
+			testing.expectf(t, n == 2, "Enter comes from Enter and the keypad's Enter: %d", n)
+		case:
+			testing.expectf(t, n == 1, "%v comes from %d keys", k, n)
+		}
 	}
 }
 
 // The keypad's Enter is Return (RAD's window layer maps both to it).
 @(test)
 test_keypad_enter_is_return :: proc(t: ^testing.T) {
-	testing.expect_value(t, key_of_scancode(.KP_ENTER), Key.Enter)
-	testing.expect_value(t, key_of_scancode(.RETURN), Key.Enter)
+	key_of := KEY_OF
+	testing.expect_value(t, key_of[.Numpad_Enter], Key.Enter)
+	testing.expect_value(t, key_of[.Enter], Key.Enter)
 }
 
 // As RAD's window layer: a character is text whatever the modifiers (AltGr's,
@@ -76,44 +94,29 @@ test_focus_lost_sends_no_release :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(inp.events), 0)
 }
 
-// Through the pump, as SDL delivers them: focus leaving the window sends no
-// release (RAD's window layer sends none), the pointer is parked at
-// (-100, -100) only once the window has been unfocused and the pointer idle
-// for half a second, and never while the window has the focus.
+// Through the pump: focus leaving the window sends no release (RAD's
+// window layer sends none), the pointer is parked at (-100, -100) only once
+// the window has been unfocused and the pointer idle for half a second, and
+// never while the window has the focus.
 @(test)
 test_pump_focus_loss_and_parking :: proc(t: ^testing.T) {
-	when ODIN_OS == .Darwin {
-		// events pushed from a test's thread don't come back through the pump
-		// on macOS (both pump tests fail on an M4): Linux runs these
-		return
-	}
-	if !sdl.Init({.EVENTS}) {
-		testing.expectf(t, false, "SDL events: %s", sdl.GetError())
-		return
-	}
-	defer sdl.Quit()
 	p: Platform
 	defer delete(p.input.events)
 	defer delete(p.input.dropped_files)
+	defer delete(p.waited)
+	p.pixel_density = 1
 	p.input.primed, p.input.focused = true, true
 	p.input.mb_down[.Left] = true
-	p.input.moved_ns = sdl.GetTicksNS()
-	push :: proc(type: sdl.EventType) {
-		e: sdl.Event
-		e.type = type
-		e.window.type = type
-		e.window.timestamp = sdl.GetTicksNS()
-		_ = sdl.PushEvent(&e)
-	}
-	push(.WINDOW_FOCUS_LOST)
+	p.input.moved_ns = now_ns()
+	append(&p.waited, win.Event{kind = .Focus, focused = false})
 	_pump(&p)
 	for e in p.input.events do testing.expect(t, e.kind != .Mouse_Release)
 	testing.expect(t, !p.input.focused && !p.input.mb_down[.Left])
 	testing.expect(t, p.input.mouse != {-100, -100}) // not idle half a second yet
-	p.input.moved_ns = sdl.GetTicksNS() - 600_000_000
+	p.input.moved_ns = now_ns() - 600_000_000
 	_pump(&p)
 	testing.expect_value(t, p.input.mouse, [2]f32{-100, -100})
-	push(.WINDOW_FOCUS_GAINED)
+	append(&p.waited, win.Event{kind = .Focus, focused = true}, win.Event{kind = .Mouse_Move, x = 5, y = 5})
 	_pump(&p)
 	testing.expect(t, p.input.focused)
 	testing.expect(t, p.input.mouse != {-100, -100})
@@ -139,92 +142,65 @@ test_frame_rate_follows_rads_targets :: proc(t: ^testing.T) {
 	testing.expect_value(t, frame_target_hz(144, slow[:4], 33), 60)
 }
 
-// Through the pump: a TEXT_INPUT that comes right after a mapped KEY_DOWN is
-// that press's text (`from_press`), whatever its characters, as SDL sends a
-// key's text from the same handler; text on its own (an input method's
-// commit), or after another event, is not.
+// Text that comes right after a mapped key press is that press's text
+// (`from_press`), whatever its characters; text on its own (an input
+// method's commit), after another event, composed (a dead key, an input
+// method), or after a key the set doesn't map, is not.
 @(test)
 test_pump_marks_a_press_text :: proc(t: ^testing.T) {
-	when ODIN_OS == .Darwin {
-		return // as test_pump_focus_loss_and_parking
-	}
-	if !sdl.Init({.EVENTS}) {
-		testing.expectf(t, false, "SDL events: %s", sdl.GetError())
-		return
-	}
-	defer sdl.Quit()
 	p: Platform
 	defer delete(p.input.events)
 	defer delete(p.input.dropped_files)
+	defer delete(p.waited)
+	p.pixel_density = 1
 	p.input.primed, p.input.focused = true, true
-	key :: proc(code: sdl.Scancode) {
-		e: sdl.Event
-		e.type = .KEY_DOWN
-		e.key.type = .KEY_DOWN
-		e.key.scancode = code
-		e.key.down = true
-		e.key.timestamp = sdl.GetTicksNS()
-		_ = sdl.PushEvent(&e)
+	key :: proc(p: ^Platform, k: win.Key) {
+		append(&p.waited, win.Event{kind = .Key_Down, key = k})
 	}
-	text :: proc(s: cstring) {
-		e: sdl.Event
-		e.type = .TEXT_INPUT
-		e.text.type = .TEXT_INPUT
-		e.text.text = s
-		e.text.timestamp = sdl.GetTicksNS()
-		_ = sdl.PushEvent(&e)
+	text :: proc(p: ^Platform, s: string, composed := false) {
+		ev := win.Event{kind = .Text, composed = composed}
+		copy(ev.text_buf[:], s)
+		ev.text_len = u8(len(s))
+		append(&p.waited, ev)
 	}
-	editing :: proc() {
-		e: sdl.Event
-		e.type = .TEXT_EDITING
-		e.edit.type = .TEXT_EDITING
-		e.edit.text = "r"
-		e.edit.timestamp = sdl.GetTicksNS()
-		_ = sdl.PushEvent(&e)
-	}
-	motion :: proc() {
-		e: sdl.Event
-		e.type = .MOUSE_MOTION
-		e.motion.type = .MOUSE_MOTION
-		e.motion.timestamp = sdl.GetTicksNS()
-		_ = sdl.PushEvent(&e)
+	motion :: proc(p: ^Platform) {
+		append(&p.waited, win.Event{kind = .Mouse_Move})
 	}
 	marks :: proc(p: ^Platform) -> (out: [dynamic]bool) {
 		out = make([dynamic]bool, context.temp_allocator)
 		for e in p.input.events do if e.kind == .Text do append(&out, e.from_press)
 		return
 	}
-	key(.R)
-	text("к")
-	text("日")
+	key(&p, .R)
+	text(&p, "к")
+	text(&p, "日")
 	_pump(&p)
 	m := marks(&p)
 	testing.expect(t, len(m) == 2 && m[0] && !m[1], "the press's text, then a commit of its own")
-	key(.R)
-	motion()
-	text("r")
+	key(&p, .R)
+	motion(&p)
+	text(&p, "r")
 	_pump(&p)
 	m = marks(&p)
 	testing.expect(t, len(m) == 1 && !m[0], "after another event it isn't the press's")
-	key(.RETURN)
+	key(&p, .Enter)
+	text(&p, "\n")
 	_pump(&p)
 	m = marks(&p)
 	testing.expect(t, len(m) == 1 && m[0], "Enter's newline is its press's")
-	// a preedit between them (an input method's), or a key the platform
-	// doesn't map: not the press's
-	key(.R)
-	editing()
-	text("r")
-	key(.INTERNATIONAL1)
-	text("¥")
+	// composed, or after a key the set doesn't map: not the press's
+	key(&p, .R)
+	text(&p, "é", composed = true)
+	key(&p, .Unknown)
+	text(&p, "¥")
 	_pump(&p)
 	m = marks(&p)
-	testing.expect(t, len(m) == 2 && !m[0] && !m[1], "after a preedit, and an unmapped key's")
+	testing.expect(t, len(m) == 2 && !m[0] && !m[1], "composed, and an unmapped key's")
 	// a repeat is a press again, its text its own
-	key(.R)
-	text("r")
-	key(.R)
-	text("r")
+	key(&p, .R)
+	text(&p, "r")
+	key(&p, .R)
+	text(&p, "r")
 	_pump(&p)
 	m = marks(&p)
 	testing.expect(t, len(m) == 2 && m[0] && m[1], "each repeat's text")

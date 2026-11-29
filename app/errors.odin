@@ -72,7 +72,7 @@ Error :: enum u8 {
 	No_Path,
 	// probe: a media file that can not be read.
 	Probe,
-	// preview: the window (`window`, SDL's reason in `spec`) or its drawing.
+	// preview: the window (`window`, what failed in `spec`) or its drawing.
 	Window,
 	Window_Drawing,
 	// render: the script's load found errors (a silent spoken line, a

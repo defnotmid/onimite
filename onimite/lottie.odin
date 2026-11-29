@@ -112,9 +112,6 @@ lottie :: proc(ctx: ^Context, f: Frame, p: Lottie_Params) {
 		doc       = doc,
 		overrides = overrides,
 	})
-	if doc.uses_blend {
-		ctx.tree.uses_blend = true
-	}
 }
 
 // The document frame `p` asks for at `f`.
@@ -242,13 +239,13 @@ draw_lottie :: proc(r: ^Renderer, n: Lottie) {
 	}
 	vg.intersect_scissor(c, pic.x, pic.y, pic.w, pic.h)
 	if opacity < 1 {
-		vg.layer_push(&r.layers, c, {opacity = opacity})
+		vg.layer_push(c, {opacity = opacity})
 	}
 	lr := lottie_renderer_of(r, doc)
 	lr.fonts = &r.media.fonts
-	vglottie.draw(c, &r.layers, lr, doc, n.frame, {pic.w / doc.width, 0, 0, pic.h / doc.height, pic.x, pic.y}, r.lottie_overrides[:])
+	vglottie.draw(c, lr, doc, n.frame, {pic.w / doc.width, 0, 0, pic.h / doc.height, pic.x, pic.y}, r.lottie_overrides[:])
 	if opacity < 1 {
-		vg.layer_pop(&r.layers, c)
+		vg.layer_pop(c)
 	}
 	for family in lr.missing {
 		report(&r.ctx, .Warning, {code = .Missing_Font, name = family})

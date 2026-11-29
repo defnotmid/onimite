@@ -12,7 +12,6 @@ import "core:sync"
 import "core:thread"
 import "deps:o3d"
 import cv "deps:ocurves"
-import "deps:oksl"
 import vg "deps:ovg"
 
 // 3D layers (`view3d{}`): a scene in three.js's terms (a camera, lights,
@@ -44,8 +43,8 @@ View3d :: struct {
 	models:                []Model_Pose,
 	particles:             []Particle_Emitter,
 	labels:                []View3d_Label,
-	// Textures drawn each frame, named: a map, a ShaderMaterial sampler or a
-	// particle sprite naming one shows it.
+	// Textures drawn each frame, named: a map, a custom material's texture
+	// or a particle sprite naming one shows it.
 	panels:                []View3d_Panel,
 	// The plane materials with `reflector = true` show (three.js's Reflector;
 	// a zero normal: none).
@@ -81,19 +80,32 @@ View3d_Video_Stream :: struct {
 	stream: int,
 }
 
-// A custom shader material (`type = "ShaderMaterial"`): its GLSL ES
-// sources, GLSL 3 flag and per-frame uniforms.
+// A custom material (a material with a `surface`): o3d's GLSL ES 3.0
+// sections (o3d.Shader_Desc), its textures and its params' values this
+// frame.
 Shader_Material :: struct {
-	vertex_shader:   string,
-	fragment_shader: string,
-	glsl3:           bool,
-	uniforms:        []o3d.Uniform,
-	// Its `uniform sampler2D`s given an image of the media by name.
-	maps:            []Shader_Map,
+	params:   string,
+	varyings: string,
+	position: string,
+	surface:  string,
+	// Its textures, by name in the shader, each an image of the media; in
+	// name order (the shader's `textures`).
+	textures: []Shader_Map,
+	values:   []o3d.Param,
 }
 
 Shader_Map :: struct {
 	name, src: string,
+}
+
+// The o3d shader a custom material compiles to (its textures' names in
+// temp memory).
+shader_desc :: proc(sh: Shader_Material) -> o3d.Shader_Desc {
+	names := make([]string, len(sh.textures), context.temp_allocator)
+	for t, i in sh.textures {
+		names[i] = t.name
+	}
+	return {params = sh.params, varyings = sh.varyings, textures = names, position = sh.position, surface = sh.surface}
 }
 
 // Where a mesh or model rides: on node `node` of the view's model number
@@ -196,7 +208,7 @@ View3d_Label :: struct {
 // A texture drawn each frame (view3d's `panels`, three.js's CanvasTexture):
 // its nodes (`content`) laid out in a `w x h` panel, drawn into an image of
 // that size in the layer's pixels and bound to the texture every map,
-// ShaderMaterial sampler and particle sprite of the view naming `name`
+// custom material texture and particle sprite of the view naming `name`
 // samples (before a media image of the name). Sampled without mipmaps, as
 // video maps are.
 View3d_Panel :: struct {
@@ -224,7 +236,7 @@ Model_Part :: struct {
 }
 
 // A material override on a glTF model: its material, texture maps and
-// optional ShaderMaterial.
+// optional custom material.
 Model_Material :: struct {
 	material: o3d.Material,
 	maps:     [Texture_Map]string,
@@ -249,7 +261,7 @@ Path_Kind :: enum u8 {
 // `GEOMETRY_TYPES`) or per-frame line, point or tube positions (`path_kind`,
 // `points`; a tube's `tube_radius` and `tube_segments` around), optional `instances` (`InstancedMesh`), its transform
 // (position, Euler XYZ rotation in radians, scale) and its material, whose
-// texture maps are media images by name (or a custom `ShaderMaterial`).
+// texture maps are media images by name (or a custom material).
 Mesh :: struct {
 	geometry:      o3d.Geometry_Key,
 	// ShapeGeometry / ExtrudeGeometry of an outline (`outline.kind != .None`).
@@ -281,7 +293,7 @@ Mesh :: struct {
 Outline_Kind :: enum u8 {
 	None,
 	// ShapeGeometry triangulated: for materials that draw its triangles
-	// (wireframe, points, a ShaderMaterial, an outline pass).
+	// (wireframe, points, a custom material, an outline pass).
 	Shape,
 	// ShapeGeometry drawn from its curves (o3d's exact shapes): one quad
 	// whose pixels take their coverage from the curves.
@@ -535,7 +547,7 @@ clone_model_material :: proc(m: ^Model_Material, arena: runtime.Allocator) {
 }
 
 // Every image name node `n` draws with: its meshes' and models' maps,
-// their ShaderMaterials' images and the materials a model's parts are
+// their custom materials' textures and the materials a model's parts are
 // drawn in (temp memory).
 @(private = "file")
 view3d_image_names :: proc(n: View3d) -> []string {
@@ -547,8 +559,8 @@ view3d_image_names :: proc(n: View3d) -> []string {
 			}
 		}
 		if sh, ok := shader.?; ok {
-			for m in sh.maps {
-				append(out, m.src)
+			for t in sh.textures {
+				append(out, t.src)
 			}
 		}
 	}
@@ -579,17 +591,19 @@ clone_shader_material :: proc(sh: ^Maybe(Shader_Material), arena: runtime.Alloca
 	if !ok {
 		return
 	}
-	s.vertex_shader = strings.clone(s.vertex_shader, arena)
-	s.fragment_shader = strings.clone(s.fragment_shader, arena)
-	s.uniforms = clone_slice(s.uniforms, arena)
-	for &u in s.uniforms {
-		u.name = strings.clone(u.name, arena)
-		u.value = clone_slice(u.value, arena)
+	s.params = strings.clone(s.params, arena)
+	s.varyings = strings.clone(s.varyings, arena)
+	s.position = strings.clone(s.position, arena)
+	s.surface = strings.clone(s.surface, arena)
+	s.values = clone_slice(s.values, arena)
+	for &v in s.values {
+		v.name = strings.clone(v.name, arena)
+		v.value = clone_slice(v.value, arena)
 	}
-	s.maps = clone_slice(s.maps, arena)
-	for &m in s.maps {
-		m.name = strings.clone(m.name, arena)
-		m.src = strings.clone(m.src, arena)
+	s.textures = clone_slice(s.textures, arena)
+	for &t in s.textures {
+		t.name = strings.clone(t.name, arena)
+		t.src = strings.clone(t.src, arena)
 	}
 }
 
@@ -673,6 +687,7 @@ view3d_sky :: proc(m: ^Media, name: string, sky: View3d_Sky) -> bool {
 @(private)
 view3d_media_init :: proc(v: ^View3d_Media) {
 	v.allocator = context.allocator
+	v.shaders.formats = VIEW3D_SHADER_FORMATS
 	v.models = make(map[string]o3d.Model)
 	v.textures_of = make(map[string]o3d.Texture_Id)
 	v.skies = make(map[string]View3d_Sky)
@@ -926,7 +941,7 @@ view3d_texture_make :: proc(m: ^Media, name: string, frame: int, environment: bo
 	}
 }
 
-// Compiles the ShaderMaterials of node `n` that the tables lack.
+// Compiles the custom materials of node `n` that the tables lack.
 @(private = "file")
 view3d_make_shaders :: proc(m: ^Media, n: View3d) {
 	context.allocator = m.view3d.allocator
@@ -955,13 +970,14 @@ view3d_make_shaders :: proc(m: ^Media, n: View3d) {
 view3d_shader_make :: proc(m: ^Media, sh: Shader_Material) {
 	v := &m.view3d
 	sync.shared_lock(&v.lock)
-	_, _, known := o3d.shader_find(&v.shaders, sh.vertex_shader, sh.fragment_shader, sh.glsl3)
+	desc := shader_desc(sh)
+	_, _, known := o3d.shader_find(&v.shaders, desc)
 	sync.shared_unlock(&v.lock)
 	if known {
 		return
 	}
 	sync.guard(&v.lock)
-	o3d.shader(&v.shaders, sh.vertex_shader, sh.fragment_shader, sh.glsl3)
+	o3d.shader(&v.shaders, desc)
 }
 
 // ---- drawing ------------------------------------------------------------------------------
@@ -1210,7 +1226,7 @@ view3d_videos :: proc(r: ^Renderer, n: View3d, job: ^View3d_Job) {
 // Fills `scene` with node `n` from the media's 3D tables (holding its
 // meshes, textures and shaders; the caller holds their lock shared),
 // reporting the media it names that is missing or does not decode and any
-// ShaderMaterial problems.
+// custom material problems.
 @(private = "file")
 view3d_scene :: proc(r: ^Renderer, n: View3d, scene: ^o3d.Scene, size: [2]int, labels: []View3d_Label_Sprite = nil, opened: ^View3d = nil) {
 	v := &r.media.view3d
@@ -1254,7 +1270,7 @@ view3d_scene :: proc(r: ^Renderer, n: View3d, scene: ^o3d.Scene, size: [2]int, l
 		check_back_facing(r, mesh, i, world, n.camera)
 		if i < len(paired) && same_mesh(mesh, paired[i]) {
 			p := paired[i]
-			view3d_mesh_opened(scene, first, p, pose_world(attach_frame(1, p.attach, p.group, opened_now), p.position, p.rotation, p.scale, p.look_at))
+			view3d_mesh_opened(&v.shaders, scene, first, p, pose_world(attach_frame(1, p.attach, p.group, opened_now), p.position, p.rotation, p.scale, p.look_at))
 		}
 	}
 	// Where attached meshes and models ride: their part's world, read right
@@ -1432,7 +1448,7 @@ view3d_scene :: proc(r: ^Renderer, n: View3d, scene: ^o3d.Scene, size: [2]int, l
 		check_back_facing(r, mesh, i, world, n.camera)
 		if i < len(paired) && same_mesh(mesh, paired[i]) {
 			p := paired[i]
-			view3d_mesh_opened(scene, first, p, pose_world(attach_frame(mesh_on_opened[i], p.attach, p.group, opened_now), p.position, p.rotation, p.scale, p.look_at))
+			view3d_mesh_opened(&v.shaders, scene, first, p, pose_world(attach_frame(mesh_on_opened[i], p.attach, p.group, opened_now), p.position, p.rotation, p.scale, p.look_at))
 		}
 	}
 	scene.environment = view3d_texture(r, n.environment)
@@ -1472,22 +1488,27 @@ same_mesh :: proc(a, b: Mesh) -> bool {
 }
 
 // The draws from `first` on, made from one mesh, at the shutter's opening:
-// `p`, the mesh then, at `transform`, its instances and a ShaderMaterial's
-// uniforms.
+// `p`, the mesh then, at `transform`, its instances and a custom
+// material's params (its values then over the frame's own).
 @(private = "file")
-view3d_mesh_opened :: proc(scene: ^o3d.Scene, first: int, p: Mesh, transform: o3d.Mat4) {
+view3d_mesh_opened :: proc(shaders: ^o3d.Shaders, scene: ^o3d.Scene, first: int, p: Mesh, transform: o3d.Mat4) {
 	instances: o3d.Instance_Range
 	if len(p.instances) > 0 {
 		instances = o3d.scene_instances(scene, aimed_instances(p, transform))
 	}
-	uniforms: o3d.Uniform_Range
-	if sh, ok := p.shader.?; ok && len(sh.uniforms) > 0 {
-		uniforms = o3d.scene_uniforms(scene, ..sh.uniforms)
+	params: o3d.Param_Range
+	if sh, ok := p.shader.?; ok && len(sh.values) > 0 && first < len(scene.draws) {
+		m := scene.draws[first].material
+		if m.shader != 0 {
+			params = o3d.scene_pack_opened_params(scene, shaders, m.shader, m.params, ..sh.values)
+		}
 	}
 	for di in first ..< len(scene.draws) {
 		o3d.scene_set_draw_opened(scene, di, transform)
 		o3d.scene_set_draw_opened_instances(scene, di, instances)
-		o3d.scene_set_draw_opened_uniforms(scene, di, uniforms)
+		if params.size > 0 {
+			o3d.scene_set_draw_opened_params(scene, di, params)
+		}
 	}
 }
 
@@ -1856,8 +1877,8 @@ view3d_opened_parts :: proc(r: ^Renderer, model: ^o3d.Model, p: Model_Pose) -> ^
 	return parts
 }
 
-// Resolves a material's textures or ShaderMaterial (reporting compile and
-// uniform problems and packing its per-frame uniforms into `scene`).
+// Resolves a material's textures or custom material (reporting compile and
+// param problems and packing its params this frame into `scene`).
 @(private = "file")
 view3d_material :: proc(r: ^Renderer, scene: ^o3d.Scene, base: o3d.Material, maps: [Texture_Map]string, shader: Maybe(Shader_Material)) -> o3d.Material {
 	material := base
@@ -1869,88 +1890,73 @@ view3d_material :: proc(r: ^Renderer, scene: ^o3d.Scene, base: o3d.Material, map
 		return material
 	}
 	v := &r.media.view3d
-	id, errors, found := o3d.shader_find(&v.shaders, sh.vertex_shader, sh.fragment_shader, sh.glsl3)
+	id, errors, found := o3d.shader_find(&v.shaders, shader_desc(sh))
 	material.shader = id
 	if !found {
 		return material
 	}
-	entry := o3d.shader_get(&v.shaders, id)
-	if entry == nil {
+	if o3d.shader_get(&v.shaders, id) == nil {
 		view3d_report_shader_errors(r, errors)
 		return material
 	}
-	material.uniforms = view3d_shader_uniforms(r, scene, entry, sh.uniforms)
-	for m in sh.maps {
-		if slot := o3d.shader_map(&v.shaders, id, m.name); slot >= 0 {
-			material.shader_maps[slot] = view3d_texture(r, m.src)
-		} else {
-			report(&r.ctx, .Warning, {code = .Shader_Undeclared_Uniform, name = "ShaderMaterial", a = m.name})
+	material.params = view3d_shader_params(r, scene, &v.shaders, id, sh.values)
+	for t in sh.textures {
+		if slot := o3d.shader_texture(&v.shaders, id, t.name); slot >= 0 {
+			material.shader_maps[slot] = view3d_texture(r, t.src)
 		}
 	}
 	return material
 }
 
+// A custom material's compile errors, each at its section's line and
+// column (`surface:12:5`).
 @(private = "file")
 view3d_report_shader_errors :: proc(r: ^Renderer, errors: []o3d.Shader_Error) {
+	SECTIONS := [o3d.Shader_Section]string {
+		.Params   = "params",
+		.Varyings = "varyings",
+		.Position = "position",
+		.Surface  = "surface",
+		.Textures = "textures",
+	}
 	for e in errors {
-		stage := "Vertex" if e.stage == .Vertex else "Fragment"
+		d := Diagnostic{code = .Shader_Compile, name = SECTIONS[e.section]}
 		if e.code == .Compile {
-			// oksl's own: its position, code and operands
-			report(&r.ctx, .Error, {code = .Shader_Compile, name = stage, shader = e.compile})
+			// oksl's own: its code and operands
+			d.shader = e.compile
 		} else {
-			report(&r.ctx, .Error, {code = .Shader_Compile, name = stage, a = o3d.shader_error_message(e, context.temp_allocator)})
+			d.a = o3d.shader_error_message(e, context.temp_allocator)
 		}
+		if e.line > 0 {
+			d.shader.pos.line, d.shader.pos.col = i32(e.line), i32(e.col)
+		}
+		report(&r.ctx, .Error, d)
 	}
 }
 
-// Checks a ShaderMaterial's uniforms and packs the declared ones into
-// `scene` using the compiled module's own name strings (which outlive the
-// frame's tree arena when a recorded frame is played later).
+// Packs a custom material's values into `scene` as its params, warning of
+// a value its params lack and a param given no value (it reads 0).
 @(private = "file")
-view3d_shader_uniforms :: proc(r: ^Renderer, scene: ^o3d.Scene, sh: ^o3d.Shader, uniforms: []o3d.Uniform) -> o3d.Uniform_Range {
-	vert := sh.pipeline.vertex
-	frag := sh.pipeline.fragment
-	kept := make([dynamic]o3d.Uniform, 0, len(uniforms), context.temp_allocator)
-	for u in uniforms {
-		v_info, in_v := oksl.find_uniform(vert, u.name)
-		f_info, in_f := oksl.find_uniform(frag, u.name)
-		if (!in_v && !in_f) || o3d_is_builtin(u.name) {
-			report(&r.ctx, .Warning, {code = .Shader_Undeclared_Uniform, name = "ShaderMaterial", a = u.name})
-			continue
+view3d_shader_params :: proc(r: ^Renderer, scene: ^o3d.Scene, shaders: ^o3d.Shaders, id: o3d.Shader_Id, values: []o3d.Param) -> o3d.Param_Range {
+	fields := o3d.shader_params(shaders, id)
+	for v in values {
+		known := false
+		for f in fields {
+			known ||= f.name == v.name
 		}
-		name := v_info.name if in_v else f_info.name
-		append(&kept, o3d.Uniform{name = name, value = u.value})
-	}
-	for stage in o3d.Shader_Stage {
-		mod := vert if stage == .Vertex else frag
-		unset: for info in mod.uniforms {
-			if o3d_is_builtin(info.name) {
-				continue
-			}
-			if stage == .Fragment {
-				if _, in_v := oksl.find_uniform(vert, info.name); in_v {
-					continue
-				}
-			}
-			for u in uniforms {
-				if u.name == info.name {
-					continue unset
-				}
-			}
-			report(&r.ctx, .Warning, {code = .Shader_Unset_Uniform, name = "ShaderMaterial", a = info.name})
+		if !known {
+			report(&r.ctx, .Warning, {code = .Shader_Undeclared_Param, name = "material", a = v.name})
 		}
 	}
-	return o3d.scene_uniforms(scene, ..kept[:])
-}
-
-@(private = "file")
-o3d_is_builtin :: proc(name: string) -> bool {
-	for b in o3d.BUILTINS {
-		if b.name == name {
-			return true
+	unset: for f in fields {
+		for v in values {
+			if v.name == f.name {
+				continue unset
+			}
 		}
+		report(&r.ctx, .Warning, {code = .Shader_Unset_Param, name = "material", a = f.name})
 	}
-	return false
+	return o3d.scene_pack_params(scene, shaders, id, ..values)
 }
 
 // A view's `background` that names no image of the media (nor a sky or a

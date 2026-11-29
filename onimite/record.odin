@@ -4,7 +4,7 @@ import "core:strings"
 import "core:thread"
 import "deps:o3d"
 import vg "deps:ovg"
-import vgsdl "deps:ovg/sdlgpu"
+import vggpu "deps:ovg/gpu"
 
 // Frames built on one thread and drawn on another: a recording renderer
 // (`renderer_init(..., recording = true)`) runs the render procs and records
@@ -184,8 +184,8 @@ play_frame_draw :: proc(p: ^Frame_Player, f: ^Frame_Record, output: vg.Render_Ou
 		frame_blur_software(p.blur, p.software, p.blur_pool)
 	}
 	if p.blur_gpu != nil && p.gpu3d != nil {
-		out := (^vgsdl.Output)(uintptr(output))
-		if err := frame_blur_gpu(p.gpu3d, p.blur_gpu, (^vgsdl.SDL_Backend)(p.player.backend.data), out.texture if out != nil else nil, p.blur_size); err != nil {
+		out := (^vggpu.Output)(uintptr(output))
+		if err := frame_blur_gpu(p.gpu3d, p.blur_gpu, (^vggpu.Gpu_Backend)(p.player.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, p.blur_size); err != nil {
 			append(&f.diagnostics, Diagnostic{severity = .Error, code = .View3d_Render, frame = f.frame, o3d = err})
 		}
 	}

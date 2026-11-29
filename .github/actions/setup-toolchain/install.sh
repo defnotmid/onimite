@@ -4,12 +4,10 @@
 #
 #   install.sh odin    Odin release + the vendor C libraries that ship as source
 #                      (Box2D's is fetched from GitHub on Linux)
-#   install.sh sdl3    SDL3 shared library built from source (Linux, macOS)
 #   install.sh lua     Lua static library built from source (macOS)
 #   install.sh env     exports ODIN_ROOT, PATH and the linker flags
 #
-# Inputs (environment): TOOLS_DIR, ODIN_VERSION, SDL_VERSION, LUA_VERSION,
-# LUA_SHA256. Also runnable locally with GITHUB_ENV / GITHUB_PATH pointed at
+# Inputs (environment): TOOLS_DIR, ODIN_VERSION, LUA_VERSION, LUA_SHA256. Also runnable locally with GITHUB_ENV / GITHUB_PATH pointed at
 # scratch files.
 set -euo pipefail
 
@@ -26,10 +24,9 @@ case "$(uname -m)" in
 	*) arch=amd64 ;;
 esac
 odin_dir="$TOOLS_DIR/odin"
-sdl_dir="$TOOLS_DIR/sdl3"
 lua_dir="$TOOLS_DIR/lua"
-# Matches Odin's default -minimum-os-version, so every static library and the
-# SDL3 dylib link without version-mismatch warnings.
+# Matches Odin's default -minimum-os-version, so every static library links
+# without version-mismatch warnings (a release builds for macOS 15, above it).
 if [ "$platform" = macos ]; then
 	export MACOSX_DEPLOYMENT_TARGET=11.0
 fi
@@ -78,29 +75,6 @@ install_odin() {
 	"$odin_dir/odin" version
 }
 
-install_sdl3() {
-	: "${SDL_VERSION:?}"
-	local src
-	src=$(mktemp -d)
-	git clone --quiet --depth 1 --branch "release-$SDL_VERSION" https://github.com/libsdl-org/SDL.git "$src"
-	local extra=()
-	if [ "$platform" = macos ]; then
-		extra+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET")
-	fi
-	cmake -S "$src" -B "$src/build" -G Ninja \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DCMAKE_INSTALL_PREFIX="$sdl_dir" \
-		-DCMAKE_INSTALL_LIBDIR=lib \
-		-DSDL_SHARED=ON -DSDL_STATIC=OFF \
-		-DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF \
-		"${extra[@]}" >/dev/null
-	cmake --build "$src/build" --parallel "$jobs" >/dev/null
-	rm -rf "${sdl_dir:?}"
-	cmake --install "$src/build" >/dev/null
-	rm -rf "${src:?}"
-	ls -l "$sdl_dir/lib"
-}
-
 # vendor:lua/5.4 links `system:lua5.4` on macOS. A static liblua5.4.a alone in
 # its directory makes -llua5.4 pick it, so the binary carries Lua and needs
 # no Homebrew keg at run time.
@@ -122,26 +96,18 @@ install_lua() {
 # Exports for later steps:
 #   ODIN_ROOT, PATH       the pinned Odin
 #   ONIMITE_LDFLAGS       -extra-linker-flags for a release link (search paths only)
-#   ONIMITE_TEST_LDFLAGS  the same plus an rpath to the CI SDL3, for tests
-#   SDL3_LIB_DIR          where the SDL3 library to bundle lives
+#   ONIMITE_TEST_LDFLAGS  the same, for tests
 export_env() {
-	local root="$odin_dir" ldflags="" testflags="" sdl_lib=""
+	local root="$odin_dir" ldflags="" testflags=""
 	case "$platform" in
-		linux)
-			sdl_lib="$sdl_dir/lib"
-			ldflags="-L$sdl_lib"
-			testflags="$ldflags -Wl,-rpath,$sdl_lib"
-			;;
+		linux) ;;
 		macos)
-			sdl_lib="$sdl_dir/lib"
-			ldflags="-L$sdl_lib -L$lua_dir/lib"
-			testflags="$ldflags -Wl,-rpath,$sdl_lib"
+			ldflags="-L$lua_dir/lib"
+			testflags="$ldflags"
 			;;
 		windows)
-			# Odin ships SDL3.dll and lua54.dll; tests find them on PATH.
+			# Odin ships lua54.dll; tests find it on PATH.
 			root=$(cygpath -w "$odin_dir")
-			sdl_lib="$odin_dir/vendor/sdl3"
-			cygpath -w "$odin_dir/vendor/sdl3" >>"$GITHUB_PATH"
 			cygpath -w "$odin_dir/vendor/lua/5.4/windows" >>"$GITHUB_PATH"
 			;;
 	esac
@@ -153,7 +119,7 @@ export_env() {
 	if [ "$platform" = macos ]; then
 		# Odin links through `clang` with -L/usr/local/lib, -L/opt/homebrew/lib
 		# and -L/opt/local/lib ahead of -extra-linker-flags, so a Mac with
-		# Homebrew's SDL3 or Lua would link those instead of the pinned ones
+		# Homebrew's Lua would link it instead of the pinned one
 		# (seen on a developer Mac). This clang drops the three paths. Added
 		# last to GITHUB_PATH, it comes first on PATH.
 		mkdir -p "$TOOLS_DIR/bin"
@@ -175,7 +141,6 @@ WRAP
 		echo "ODIN_ROOT=$root"
 		echo "ONIMITE_LDFLAGS=$ldflags"
 		echo "ONIMITE_TEST_LDFLAGS=$testflags"
-		echo "SDL3_LIB_DIR=$sdl_lib"
 		if [ "$platform" = macos ]; then
 			echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
 		fi
@@ -184,8 +149,7 @@ WRAP
 
 case "${1:-}" in
 	odin) install_odin ;;
-	sdl3) install_sdl3 ;;
 	lua) install_lua ;;
 	env) export_env ;;
-	*) echo "usage: $0 odin|sdl3|lua|env" >&2; exit 2 ;;
+	*) echo "usage: $0 odin|lua|env" >&2; exit 2 ;;
 esac

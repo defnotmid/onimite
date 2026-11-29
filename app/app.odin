@@ -11,8 +11,8 @@ import script "../script"
 import "../speech"
 import vg "deps:ovg"
 import odimg "deps:oicut/image"
-import vgsdl "deps:ovg/sdlgpu"
-import sdl "vendor:sdl3"
+import vgg "deps:ovg/gpu"
+import ogpu "deps:oplat/gpu"
 import platform "../platform"
 
 App_State :: struct {
@@ -50,15 +50,16 @@ App_State :: struct {
 	software:       bool,
 	// Bytes of decoded images every media keeps (--image-cache).
 	image_budget:   int,
-	gpu:            vgsdl.SDL_Backend,
+	gpu:            vgg.Gpu_Backend,
 	gpu_ready:      bool,
 	// The GPU 3D layers render on (on `gpu`'s device).
 	gpu3d:          om.View3d_Gpu,
 	// The GPU could not be set up: renderers draw on the CPU (the choice
 	// in `software` stays the user's).
 	gpu_failed:     bool,
-	// The device `gpu` draws on, made by `renderer` (nil: none).
-	gpu_device:     ^sdl.GPUDevice,
+	// The device `gpu` draws on, the process's (platform.gpu_device), taken
+	// by `renderer` (nil: none).
+	gpu_device:     ^ogpu.Device,
 	preview:        Preview_State,
 	// Debug_Set: time and log what runs; log the clip frames shown.
 	debug:          bool,
@@ -159,11 +160,11 @@ app_destroy :: proc(app: ^App_State) {
 	}
 	om.view3d_gpu_destroy(&app.gpu3d)
 	if app.gpu_ready {
-		vgsdl.destroy(&app.gpu)
+		vgg.destroy(&app.gpu)
 	}
-	if app.gpu_device != nil {
-		sdl.DestroyGPUDevice(app.gpu_device)
-	}
+	// After everything that drew on it.
+	platform.gpu_device_shutdown()
+	app.gpu_device = nil
 	script.unload(&app.script)
 	script_inputs_clear(app)
 	virtual.arena_destroy(&app.failure_arena)
@@ -275,7 +276,7 @@ command_apply :: proc(app: ^App_State, row: Command_Row) -> Error {
 		return preview_open(app, regs)
 	case .Update:
 		return update_run(app, regs)
-	case .Solo_Set, .Playback_Toggle, .Playback_Set, .Frame_Set, .Frame_Step, .Frame_Start, .Seconds_Step, .Scene_Step, .Present_Next, .Present_Previous, .Blackout_Toggle, .Script_Reload, .Script_Open, .File_Dialog, .Loop_Toggle, .Loop_Set, .Mute_Toggle, .Mute_Set, .Volume_Set, .Volume_Step, .Bookmark_Toggle, .Mark_In, .Mark_Out, .Mark_Point, .Mark_Delete, .Timeline_Zoom, .Timeline_Fit, .Timeline_Pan, .Timeline_Follow, .Timeline_Toggle, .Timeline_Row_Toggle, .Picture_Zoom, .Picture_Pan, .Picture_Fit, .Fullscreen_Toggle, .Cursor_Hover, .Watch_Show, .Go_To, .View_Scroll, .View_Filter, .Problem_Step, .Quit, .Font_Size_Increase, .Font_Size_Decrease:
+	case .Solo_Set, .Playback_Toggle, .Playback_Set, .Frame_Set, .Frame_Step, .Frame_Start, .Seconds_Step, .Scene_Step, .Present_Next, .Present_Previous, .Blackout_Toggle, .Script_Reload, .Script_Open, .Loop_Toggle, .Loop_Set, .Mute_Toggle, .Mute_Set, .Volume_Set, .Volume_Step, .Bookmark_Toggle, .Mark_In, .Mark_Out, .Mark_Point, .Mark_Delete, .Timeline_Zoom, .Timeline_Fit, .Timeline_Pan, .Timeline_Follow, .Timeline_Toggle, .Timeline_Row_Toggle, .Picture_Zoom, .Picture_Pan, .Picture_Fit, .Fullscreen_Toggle, .Cursor_Hover, .Watch_Show, .Go_To, .View_Scroll, .View_Filter, .Problem_Step, .Quit, .Font_Size_Increase, .Font_Size_Decrease:
 		preview_apply(app, row.kind, regs)
 	case .Panel_Split, .Panel_Close, .Panel_Resize, .View_Open, .View_Close, .View_Select, .View_Move, .Row_View_Open, .Row_View_Close, .Watch_Expand, .Watch_Input_Add, .Watch_Input_Set, .Watch_Input_Remove, .Watch_Input_Move, .Lister_Open, .Lister_Filter, .Lister_Close:
 		workspace_apply(&app.preview.workspace, row.kind, regs)
@@ -387,26 +388,23 @@ renderer :: proc(app: ^App_State, scale: f32) -> (^om.Renderer, Error) {
 	if !app.renderer_ready {
 		backend: Maybe(vg.Backend)
 		if !app.software && !app.gpu_ready && !app.gpu_failed {
-			// onimite's own device, so that a machine whose only adapter is
-			// a software one draws on the CPU (platform.gpu_device_create).
-			device := platform.gpu_device_headless()
+			// The process's device, none where the only one is a CPU
+			// implementation of the API (platform.gpu_device).
+			device, why := platform.gpu_device()
 			if device == nil {
-				warn("no GPU (%s), drawing on the CPU", sdl.GetError())
+				warn("no GPU (%s), drawing on the CPU", why)
 				app.gpu_failed = true
-			} else if err := vgsdl.init(&app.gpu, device); err != nil {
-				sdl.DestroyGPUDevice(device)
+			} else if err := vgg.init(&app.gpu, device); err != nil {
 				warn("no GPU (%v), drawing on the CPU", err)
 				app.gpu_failed = true
 			} else {
 				app.gpu_device = device
 				app.gpu_ready = true
 				app.gpu3d.device = device
-				// The scripts' shaders compile to the device's code.
-				om.media_gpu_formats(&app.media, app.gpu.shader_format)
 			}
 		}
 		if app.gpu_ready && !app.software {
-			backend = vgsdl.backend(&app.gpu)
+			backend = vgg.backend(&app.gpu)
 		}
 		if err := om.renderer_init(&app.renderer, &app.script.video, &app.media, scale, backend); err != nil {
 			return nil, fail(app, {code = .Renderer, render = err})

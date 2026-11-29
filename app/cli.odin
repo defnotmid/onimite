@@ -15,7 +15,7 @@ import om "../onimite"
 import enc "../encode"
 import vg "deps:ovg"
 import odimg "deps:oicut/image"
-import vgsdl "deps:ovg/sdlgpu"
+import vgg "deps:ovg/gpu"
 
 // The command line's handlers: render, frame, strip, onion, snapshot,
 // timeline and inspect, with fframes' outputs (text or --json).
@@ -981,16 +981,14 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		run.cpu = &cpu
 		backend = vg.software_backend(&sw)
 	} else {
-		// Record frame N + 1 while the GPU draws frame N.
-		app.gpu.frames_in_flight = 2
-		backend = vgsdl.backend(&app.gpu)
+		// (Frames the encoder converts go into its recorders, which it
+		// submits, so ovg never waits on them.)
+		backend = vgg.backend(&app.gpu)
 	}
 	defer if r.is_software {
 		om.pool_work_destroy(&work)
 		om.cpu_drawing_destroy(&cpu)
 		vg.software_backend_destroy(&sw)
-	} else {
-		app.gpu.frames_in_flight = 0
 	}
 	// No frame is in flight yet: pins left by an earlier render go.
 	om.media_evict(&app.media)
@@ -1006,7 +1004,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 	blur: om.Frame_Blur
 	blur_gpu: om.Frame_Blur_Gpu
 	defer om.frame_blur_destroy(&blur)
-	defer if blur_gpu.color != nil {
+	defer if blur_gpu.color != 0 {
 		om.frame_blur_gpu_destroy(&app.gpu3d, &blur_gpu)
 	}
 	for &p in players {
@@ -1082,8 +1080,10 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 				failed = encoder_failure(&e, err, f)
 				break
 			}
-			target := vgsdl.Output{texture = enc.gpu_nv12_target(&yuv), format = .R8G8B8A8_UNORM, width = r.width, height = r.height}
-			om.play_frame(&players[k], &done.record, vgsdl.output(&target))
+			// The frame, its motion blur and its conversion are one submit.
+			texture, recorder := enc.gpu_nv12_begin(&yuv)
+			target := vgg.Output{texture = texture, format = .RGBA8_Unorm, width = r.width, height = r.height, recorder = recorder}
+			om.play_frame(&players[k], &done.record, vgg.output(&target))
 			err := enc.gpu_nv12_submit(&yuv, f)
 			if err == nil {
 				err = enc.gpu_nv12_feed(&yuv, &e, wait = false)

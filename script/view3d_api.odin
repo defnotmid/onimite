@@ -590,15 +590,22 @@ read_point_colors :: proc(L: ^lua.State, t: c.int, count: int) -> []o3d.Vec4 {
 // MeshStandardMaterial, MeshPhysicalMaterial (the standard one with a clear
 // coat, sheen and transmission), MeshBasicMaterial (unlit: its colour, opacity and
 // `map`), MeshToonMaterial (banded light), LineBasicMaterial (`linewidth`, `size_attenuation`),
-// PointsMaterial (`size`, `size_attenuation`, `map`) or ShaderMaterial
-// (custom GLSL ES vertex and fragment shaders and per-frame uniforms).
-// Texture maps are media images by name.
+// PointsMaterial (`size`, `size_attenuation`, `map`), or with a `surface` a
+// custom material: o3d's GLSL ES 3.0 sections (`params`, `varyings`,
+// `position`, `surface`), its `textures` (shader name = image of the
+// media) and its params' `values` this frame. Texture maps are media
+// images by name.
 @(private = "file")
 read_material :: proc(L: ^lua.State, s: ^Script, t: c.int, default_type: string, m: ^o3d.Material, maps: ^[om.Texture_Map]string, shader: ^Maybe(om.Shader_Material)) {
 	outer := fields_push(L, t)
 	defer fields_pop(L, s, t, "material", outer)
-	kind := get_str(L, t, "type", default_type)
+	custom := has_field(L, t, "surface")
+	kind := get_str(L, t, "type", "" if custom else default_type)
+	if custom && kind != "" {
+		bad_string(L, "material type", kind, "none: a material with a `surface` is a custom material")
+	}
 	switch kind {
+	case "":
 	case "MeshStandardMaterial", "MeshPhysicalMaterial":
 	case "MeshBasicMaterial":
 		m.flags += {.Basic}
@@ -611,12 +618,13 @@ read_material :: proc(L: ^lua.State, s: ^Script, t: c.int, default_type: string,
 		m.flags += {.Basic}
 		m.mode = .Points
 	case "ShaderMaterial":
+		bad_string(L, "material type", kind, "a custom material, which has no `type` but `params`, `position`, `surface`, `textures` and `values`; ShaderMaterial is gone")
 	case "ShadowMaterial":
 		// only the shadows it receives: black at `opacity` where lit less
 		m.flags += {.Shadow_Only}
 		m.color = {}
 	case:
-		bad_string(L, "material type", kind, "MeshStandardMaterial, MeshPhysicalMaterial, MeshBasicMaterial, MeshToonMaterial, ShadowMaterial, LineBasicMaterial, PointsMaterial or ShaderMaterial")
+		bad_string(L, "material type", kind, "MeshStandardMaterial, MeshPhysicalMaterial, MeshBasicMaterial, MeshToonMaterial, ShadowMaterial, LineBasicMaterial, PointsMaterial, or a custom material (a `surface`, no `type`)")
 	}
 	if get_bool(L, t, "transparent", false) {
 		m.flags += {.Transparent}
@@ -640,35 +648,45 @@ read_material :: proc(L: ^lua.State, s: ^Script, t: c.int, default_type: string,
 	case:
 		bad_string(L, "material side", side, "front, back or double")
 	}
-	if kind == "ShaderMaterial" {
+	if custom {
 		sh := om.Shader_Material {
-			vertex_shader   = get_str(L, t, "vertex_shader", ""),
-			fragment_shader = get_str(L, t, "fragment_shader", ""),
-			glsl3           = get_bool(L, t, "glsl3", false),
+			params   = get_str(L, t, "params", ""),
+			varyings = get_str(L, t, "varyings", ""),
+			position = get_str(L, t, "position", ""),
+			surface  = get_str(L, t, "surface", ""),
 		}
-		field(L, t, "uniforms")
+		// its textures by their names in the shader (`tex(name)`), each an
+		// image of the media; in name order, the shader's `textures`
+		field(L, t, "textures")
 		if lua.istable(L, -1) {
-			ut := lua.absindex(L, -1)
-			uniforms := make([dynamic]o3d.Uniform, context.temp_allocator)
-			maps := make([dynamic]om.Shader_Map, context.temp_allocator)
-			for key in sorted_keys(L, ut) {
-				push_key(L, ut, key)
-				// an image of the media by name: the sampler2D's texture
-				if lua.type(L, -1) == .STRING {
-					str := string(lua.tostring(L, -1))
-					if kind, ok := om.media_kind_of(str); ok && kind == .Image {
-						append(&maps, om.Shader_Map{key, strings.clone(str, context.temp_allocator)})
-						lua.pop(L, 1)
-						continue
-					}
+			tt := lua.absindex(L, -1)
+			textures := make([dynamic]om.Shader_Map, context.temp_allocator)
+			for key in sorted_keys(L, tt) {
+				push_key(L, tt, key)
+				src := string(lua.tostring(L, -1)) if lua.type(L, -1) == .STRING else ""
+				if kind, ok := om.media_kind_of(src); !ok || kind != .Image {
+					bad_string(L, "material texture", src, "an image of the media by name")
 				}
-				values := make([dynamic]f32, context.temp_allocator)
-				read_shader_floats(L, -1, &values)
-				append(&uniforms, o3d.Uniform{name = key, value = values[:]})
+				append(&textures, om.Shader_Map{key, strings.clone(src, context.temp_allocator)})
 				lua.pop(L, 1)
 			}
-			sh.uniforms = uniforms[:]
-			sh.maps = maps[:]
+			sh.textures = textures[:]
+		}
+		lua.pop(L, 1)
+		// its params' values: numbers, lists of them (vectors, matrices
+		// column by column, arrays) and colours (linear light, then alpha)
+		field(L, t, "values")
+		if lua.istable(L, -1) {
+			vt := lua.absindex(L, -1)
+			values := make([dynamic]o3d.Param, context.temp_allocator)
+			for key in sorted_keys(L, vt) {
+				push_key(L, vt, key)
+				floats := make([dynamic]f32, context.temp_allocator)
+				read_shader_floats(L, -1, &floats)
+				append(&values, o3d.Param{name = key, value = floats[:]})
+				lua.pop(L, 1)
+			}
+			sh.values = values[:]
 		}
 		lua.pop(L, 1)
 		shader^ = sh
@@ -994,7 +1012,7 @@ read_label :: proc(L: ^lua.State, s: ^Script, t: c.int) -> (l: om.View3d_Label, 
 
 // view3d's `panels` (three.js's CanvasTexture): `{ name = { w = 512, h = 512,
 // draw = function() ... end }, ... }`, each a texture drawn every frame, its
-// nodes laid out in its `w x h` panel, that a map, a ShaderMaterial sampler
+// nodes laid out in its `w x h` panel, that a map, a custom material's texture
 // or a particle sprite of the view names. Read in name order.
 @(private = "file")
 read_panels :: proc(L: ^lua.State, s: ^Script, t: c.int) -> []om.View3d_Panel {

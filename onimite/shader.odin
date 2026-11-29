@@ -9,7 +9,6 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import vg "deps:ovg"
-import "deps:o3d"
 import "deps:oksl"
 
 // Shader layers (fframes' `Shader::sksl` / `Shader::shadertoy`): SkSL,
@@ -18,7 +17,7 @@ import "deps:oksl"
 // opacity). Programs compile once per process, cached by their sources'
 // hash; a frame's node carries its packed uniform blocks in the frame
 // arena. Drawing runs the program into a pooled image at the box's
-// on-screen pixel size (ovg `run_program`: SDL_GPU, or oksl's CPU
+// on-screen pixel size (ovg `run_program`: on the GPU, or oksl's CPU
 // interpreter on the software backend in row bands across threads) and
 // fills the box with it.
 //
@@ -209,18 +208,12 @@ Shader_Library :: struct {
 	stateful: [dynamic]bool,
 	by_hash:  map[u64]int,
 	arena:    virtual.Arena,
-	// The layer vertex shader every program draws with (oksl's
-	// LAYER_VERTEX_GLSL), compiled with the first program registered and
-	// freed with the library: a recorded program reads its code as long as
-	// its fragment shader's.
-	vertex:   ^oksl.Module,
 }
 
 shader_library_destroy :: proc(l: ^Shader_Library) {
 	for g in l.graphs {
 		oksl.destroy_program(g)
 	}
-	oksl.destroy(l.vertex)
 	delete(l.hashes)
 	delete(l.labels)
 	delete(l.graphs)
@@ -233,10 +226,17 @@ shader_library_destroy :: proc(l: ^Shader_Library) {
 	l^ = {}
 }
 
-// oksl's options for a shader drawn in the frames of `m`: `extra`, and the
-// GPU code of the device they draw on (`Media.gpu_formats`).
-shader_options :: proc(m: ^Media, extra := oksl.Options{}) -> oksl.Options {
-	return o3d.shader_options(m.gpu_formats, extra)
+// A shader compiles once, in oplat gpu/'s layout (oksl's .Oplat; its
+// uniform block in Odin's struct layout): one module holds its CPU program,
+// which the software backend runs with its push block packed by
+// oksl.fixed_push (`shader_bands`), and this OS's GPU code (SPIR-V for
+// Vulkan, MSL on macOS). Every frame packs its blocks for it, whichever
+// backend draws.
+shader_options :: proc(extra := oksl.Options{}) -> oksl.Options {
+	o := extra
+	o.layout = .Oplat
+	o.no_spirv, o.no_msl = ODIN_OS == .Darwin, ODIN_OS != .Darwin
+	return o
 }
 
 // The program of `passes` (with `common`, drawing pass `output`), compiled
@@ -253,7 +253,8 @@ shader_library_get :: proc(l: ^Shader_Library, m: ^Media, passes: []Shader_Pass,
 	specs := make([]oksl.Pass_Spec, len(passes), context.temp_allocator)
 	compiled := true
 	for pass, pi in passes {
-		mod, errs, ok := oksl.compile(pass.source, shader_options(m, {profile = pass.profile, prelude = common, unclamped = pi != output}))
+		extra := oksl.Options{profile = pass.profile, prelude = common, unclamped = pi != output}
+		mod, errs, ok := oksl.compile(pass.source, shader_options(extra))
 		if mod == nil {
 			for s in specs[:pi] {
 				oksl.destroy(s.module)
@@ -745,9 +746,11 @@ Shader_State :: struct {
 
 // What the CPU program callback needs.
 Shader_Cpu :: struct {
-	module: ^oksl.Module,
-	// The renderer whose programs it runs (its Cpu_Drawing shades them).
-	r:      ^Renderer,
+	module:   ^oksl.Module,
+	// The ^Renderer whose programs it runs (its Cpu_Drawing shades them),
+	// kept on purpose: a renderer stays where it was initialized, and
+	// renderer_destroy frees its programs before it goes.
+	renderer: rawptr,
 }
 
 shader_state_destroy :: proc(s: ^Shader_State, c: ^vg.Canvas) {
@@ -928,38 +931,20 @@ shader_program :: proc(r: ^Renderer, i, pass: int, m: ^oksl.Module) -> (vg.Progr
 	return id, true
 }
 
-// Registers module `m` with the canvas; `cpu` gets its CPU callback data.
+// Registers a shader with the canvas: module `m`'s GPU code and its CPU
+// program; `cpu` gets its CPU callback data.
 @(private)
 shader_register :: proc(r: ^Renderer, m: ^oksl.Module, cpu: ^^Shader_Cpu) -> (vg.Program_Id, vg.Error) {
 	s := &r.shader_state
-	l := &r.ctx.shaders
-	if l.vertex == nil {
-		// a fixed source (oksl's test_layer_vertex compiles it): failing is
-		// oksl's bug, reported as the program's load
-		v, _, ok := oksl.compile(oksl.LAYER_VERTEX_GLSL, shader_options(r.media, {profile = .Glsl, stage = .Vertex, no_cpu = true}))
-		if !ok {
-			oksl.destroy(v)
-			return {}, .General
-		}
-		l.vertex = v
-	}
 	cpu^ = new(Shader_Cpu)
-	cpu^^ = {m, r}
+	cpu^^ = {m, rawptr(r)}
 	return vg.create_program(
 		&r.canvas,
 		{
-			frag_spirv = slice.to_bytes(m.spirv),
-			frag_spirv_entry = oksl.SPIRV_ENTRY,
-			frag_msl = transmute([]u8)m.msl,
-			frag_msl_entry = oksl.MSL_ENTRY,
-			vert_spirv = slice.to_bytes(l.vertex.spirv),
-			vert_spirv_entry = oksl.SPIRV_ENTRY,
-			vert_msl = transmute([]u8)l.vertex.msl,
-			vert_msl_entry = oksl.MSL_ENTRY,
-			frag_dxbc = m.dxbc,
-			frag_dxbc_entry = oksl.DXBC_ENTRY,
-			vert_dxbc = l.vertex.dxbc,
-			vert_dxbc_entry = oksl.DXBC_ENTRY,
+			spirv = slice.to_bytes(m.spirv),
+			spirv_entry = oksl.SPIRV_ENTRY,
+			msl = transmute([]u8)m.msl,
+			msl_entry = oksl.MSL_ENTRY,
 			uniform_size = m.block_size,
 			num_samplers = m.num_samplers,
 			cpu = shader_cpu_run,
@@ -1137,7 +1122,7 @@ Shader_Band :: struct {
 @(private = "file")
 shader_cpu_run :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: vg.Pixel_Format, sampler: vg.Program_Sampler) {
 	sc := (^Shader_Cpu)(user)
-	s := renderer_cpu(sc.r)
+	s := renderer_cpu((^Renderer)(sc.renderer))
 	next := 0
 	band := Shader_Band{sc.module, uniforms, width, height, out, stride, format, nil, sampler, nil, &next}
 	if format == .RGBA16F {
@@ -1175,9 +1160,12 @@ shader_bands :: proc(b: ^Shader_Band, scratch: ^oksl.Scratch) {
 			return
 		}
 		h := min(BAND_ROWS, b.height - y)
-		opts := oksl.Run_Options{y = y, w = b.width, h = h, channel_images = b.sampler.images[:], channel_sizes = b.sampler.sizes[:]}
+		// The push block (the uniform block's address and each channel's
+		// texture and sampler) packed for the CPU, on the stack.
+		fp: oksl.Fixed_Push
+		push, opts := oksl.fixed_push(&fp, b.module, b.uniforms, b.sampler.images[:], {y = y, w = b.width, h = h})
 		if b.format != .RGBA16F {
-			oksl.run(&b.module.program, b.uniforms, b.width, b.height, b.out, b.stride, scratch, opts)
+			oksl.run(&b.module.program, push, b.width, b.height, b.out, b.stride, scratch, opts)
 			continue
 		}
 		// Pixels the program discards keep the cleared target's values.
@@ -1187,7 +1175,7 @@ shader_bands :: proc(b: ^Shader_Band, scratch: ^oksl.Scratch) {
 				b.scratch[row * b.width + x] = {f32(dst[x][0]), f32(dst[x][1]), f32(dst[x][2]), f32(dst[x][3])}
 			}
 		}
-		oksl.run_f32(&b.module.program, b.uniforms, b.width, b.height, b.scratch, scratch, opts)
+		oksl.run_f32(&b.module.program, push, b.width, b.height, b.scratch, scratch, opts)
 		for row in y ..< y + h {
 			dst := slice.reinterpret([][4]f16, b.out[row * b.stride:][:b.width * size_of([4]f16)])
 			for x in 0 ..< b.width {

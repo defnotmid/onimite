@@ -1,66 +1,53 @@
 package onimite_encode
 
 import "core:log"
-import "core:mem"
 import "core:sync"
 import "core:testing"
-import sdl "vendor:sdl3"
+import gpu "deps:oplat/gpu"
 
 // The compute pass (SPIR-V on Vulkan, MSL on Metal) gives the same planes as
-// the CPU conversion. Skipped without an SDL_GPU device, which includes
-// macOS: tests run off the main thread, where Cocoa (needed by SDL's Metal
-// driver) won't start.
+// the CPU conversion. Skipped without a GPU device.
 @(test)
 test_gpu_nv12_matches_cpu :: proc(t: ^testing.T) {
 	// Odd widths exercise the luma row padding (y_stride rounds up to 8).
 	W :: 70
 	H :: 46
-	if !sdl.Init({.VIDEO}) {
-		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
-		if !sdl.Init({.VIDEO}) {
-			log.info("no SDL video: skipped")
-			return
-		}
-	}
-	defer sdl.Quit()
+	d: gpu.Device
 	sync.lock(&vulkan_start) // see video_decode_test.odin
-	device := sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil)
+	derr := gpu.device_init(&d, {})
 	sync.unlock(&vulkan_start)
-	if device == nil {
-		log.infof("no SDL_GPU device (%s): skipped", sdl.GetError())
+	if derr != .None {
+		log.infof("no GPU device (%v): skipped", derr)
 		return
 	}
-	defer sdl.DestroyGPUDevice(device)
+	defer gpu.device_destroy(&d)
 
 	g: GPU_NV12
-	if !testing.expect_value(t, gpu_nv12_init(&g, device, W, H), Error.None) {
+	if !testing.expect_value(t, gpu_nv12_init(&g, &d, W, H), Error.None) {
 		return
 	}
 	defer gpu_nv12_destroy(&g)
 
-	rgba := make([]u8, W * H * 4, context.temp_allocator)
+	up, uerr := gpu.slab_create(&d, .Cpu_Write, W * H * 4)
+	if !testing.expect_value(t, uerr, gpu.Error.None) {
+		return
+	}
+	defer gpu.slab_destroy(&d, up)
+	rgba := gpu.slab_cpu(&d, up)[:W * H * 4]
 	seed: u32 = 12345
 	for &b, i in rgba {
 		seed = seed * 1664525 + 1013904223
 		b = 255 if i % 4 == 3 else u8(seed >> 24)
 	}
-	transfer := sdl.CreateGPUTransferBuffer(device, {usage = .UPLOAD, size = u32(len(rgba))})
-	defer sdl.ReleaseGPUTransferBuffer(device, transfer)
-	mem.copy(sdl.MapGPUTransferBuffer(device, transfer, false), raw_data(rgba), len(rgba))
-	sdl.UnmapGPUTransferBuffer(device, transfer)
-	cmd := sdl.AcquireGPUCommandBuffer(device)
-	pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUTexture(pass, {transfer_buffer = transfer, pixels_per_row = W, rows_per_layer = H}, {texture = gpu_nv12_target(&g), w = W, h = H, d = 1}, false)
-	sdl.EndGPUCopyPass(pass)
-	testing.expect(t, sdl.SubmitGPUCommandBuffer(cmd))
-
+	// The frame "renders" by a copy into the slot's target, which the
+	// conversion then reads.
+	target, r := gpu_nv12_begin(&g)
+	gpu.copy_buffer_to_texture(r, gpu.slab_gpu(&d, up), target)
+	gpu.barrier(r, {.Copy}, {.Compute})
 	testing.expect_value(t, gpu_nv12_submit(&g, 7), Error.None)
 	data, frame, _ := gpu_nv12_wait(&g)
 	defer gpu_nv12_release(&g)
 	testing.expect_value(t, frame, 7)
-	if !testing.expect(t, data != nil, "map") {
-		return
-	}
 
 	want := make([]u8, W * H * 3 / 2, context.temp_allocator)
 	rgba_to_i420(rgba, W, H, want)
@@ -84,4 +71,5 @@ test_gpu_nv12_matches_cpu :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, mismatches, 0)
+	testing.expect_value(t, d.validation_errors, 0)
 }
