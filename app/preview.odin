@@ -507,8 +507,11 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	pictures := render.Pictures{device = p.device}
 	defer render.pictures_destroy(&pictures)
 
+	// What draws the window's canvas: made on its backend below, after it,
+	// and destroyed before it.
+	wr: vg.Renderer
 	r: render.Renderer
-	render.init(&r, p.device, p.surface, p.window, &pictures)
+	render.init(&r, &wr, p.device, p.surface, p.window, &pictures)
 	defer render.destroy(&r)
 	pv.renderer = &r
 	defer pv.renderer = nil
@@ -540,8 +543,10 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		vg.software_backend_destroy(&cpu)
 		om.pool_work_destroy(&cpu_work)
 	}
+	vg.renderer_init(&wr, backend)
+	defer vg.renderer_destroy(&wr)
 	canvas: vg.Canvas
-	vg.canvas_init(&canvas, backend)
+	vg.canvas_init(&canvas, vg.renderer_target(&wr))
 	defer vg.canvas_destroy(&canvas)
 	defer media_images_release(pv, &canvas)
 
@@ -628,7 +633,7 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		preview_playback_advance(app, dt)
 		preview_take_published(app, &canvas, now)
 		// The pictures the worker wrote before it published them.
-		render.pictures_run(&pictures, &canvas)
+		render.pictures_run(&pictures, &wr, &canvas)
 		preview_motion_advance(app, p.frame_dt) // the cameras ease as the UI does
 		preview_view_follow(app)
 		preview_layout(app, &p)

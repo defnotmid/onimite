@@ -28,7 +28,7 @@ import "deps:oksl"
 //   behind runs its feedback passes alone for the frames since its iFrame 0,
 //   or since its own state or a checkpoint inside that span, building the
 //   frames but drawing nothing else. Recording renderers record those
-//   frames as extra records their players play before the frame
+//   frames as extra records the player plays before the frame
 //   (`Frame_Record.sims`); direct ones flush each.
 // - The preview keeps checkpoints (`feedback_checkpoints`): copies of every
 //   instance's buffers each `every` frames, in a byte-budgeted cache (least
@@ -442,7 +442,7 @@ feedback_catch_up :: proc(r: ^Renderer, index: int, rec: ^Frame_Record = nil) {
 			clear(&r.video_uploads)
 		} else {
 			r.software.pool = software_pool(r)
-			vg.flush(&r.canvas)
+			canvas_flush(r)
 		}
 	}
 	if start < index {

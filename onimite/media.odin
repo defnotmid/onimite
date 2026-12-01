@@ -447,7 +447,7 @@ media_image_release :: proc(m: ^Media, img: ^Media_Image) {
 // (frames still being built or played). With the default no frame is in flight: nothing
 // is spared and the pins are dropped. Call between frames. The texture keys
 // of the evicted images (`key` and `key | 1`) are appended to `evicted`,
-// for shared textures the caller frees (`vg.shared_images_remove`).
+// for keyed textures the caller frees (`vg.renderer_release`).
 media_evict :: proc(m: ^Media, keep_from := max(int), evicted: ^[dynamic]u64 = nil) {
 	c := m.cache
 	sync.guard(&c.lock)

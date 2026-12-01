@@ -1027,11 +1027,13 @@ media_image_id :: proc(r: ^Renderer, name: string) -> (vg.Image_Id, bool) {
 	if found && e.key == img.key {
 		return e.id, true
 	}
-	// One texture per decode for all the players of recorded frames; the
-	// pixels stay while frames using them are in flight.
+	// One texture per decode, keyed in the vg.Renderer that draws it, for
+	// every canvas of it; the pixels stay while frames using them are in
+	// flight.
 	id, err := vg.create_image_shared(&r.canvas, vg.image_source_rgba(img.pixels, u32(img.width), u32(img.height)), img.key, stable = true)
 	if found {
 		vg.delete_image(&r.canvas, e.id)
+		media_key_release(r, e.key)
 		e^ = {}
 	}
 	if err != nil {
@@ -1079,6 +1081,7 @@ shader_child_image :: proc(r: ^Renderer, name: string) -> vg.Image_Id {
 	if found {
 		if vg.image_id_valid(e.id) {
 			vg.delete_image(&r.canvas, e.id)
+			media_key_release(r, e.key | 1)
 		}
 		e^ = {id, img.key}
 	} else {

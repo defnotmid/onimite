@@ -16,6 +16,9 @@ import gpu "deps:oplat/gpu"
 // window's thread touches a software picture's pixels.
 Picture :: struct {
 	texture: gpu.Texture,
+	// A texture picture's number, its key in the window's vg.Renderer
+	// (image_borrow): unique for the window's life, unlike the handle.
+	serial:  u64,
 	// A software picture: 1 + its row in the window's images (0: none).
 	key:     u32,
 	size:    [2]u32,
@@ -51,6 +54,8 @@ Pictures :: struct {
 	bytes:     [dynamic]u8,
 	free_keys: [dynamic]u32,
 	keys:      u32,
+	// Texture pictures made so far (atomic): the next one's serial.
+	serials:   u64,
 	// The window's thread's: the rows taken from the queue (the two swap
 	// each frame), the images by key - 1, and the keys let go of this frame,
 	// whose images go once it is shown.
@@ -108,7 +113,10 @@ picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false) -> Picture {
 		usage := gpu.Texture_Usage{.Sampled}
 		if target do usage += {.Color_Target}
 		texture, err := gpu.texture_create(ps.device, {width = size.x, height = size.y, format = .RGBA8_Unorm, usage = usage})
-		return {texture = texture, size = size} if err == .None else {}
+		if err != .None {
+			return {}
+		}
+		return {texture = texture, serial = sync.atomic_add(&ps.serials, 1) + 1, size = size}
 	}
 	sync.guard(&ps.mutex)
 	key: u32
@@ -188,8 +196,9 @@ picture_retire :: proc(ps: ^Pictures, p: Picture) {
 
 // The window's thread, before it draws (after taking what the other threads
 // published with their pictures, which they wrote first): the software
-// pictures' rows queued so far, in order, on canvas `c`.
-pictures_run :: proc(ps: ^Pictures, c: ^vg.Canvas) {
+// pictures' rows queued so far, in order, on canvas `c`, whose renderer
+// `vgr` takes the pixels (one copy: a new image is applied first).
+pictures_run :: proc(ps: ^Pictures, vgr: ^vg.Renderer, c: ^vg.Canvas) {
 	if ps.device != nil {
 		return
 	}
@@ -197,15 +206,21 @@ pictures_run :: proc(ps: ^Pictures, c: ^vg.Canvas) {
 	ps.ops, ps.run_ops = ps.run_ops, ps.ops
 	ps.bytes, ps.run_bytes = ps.run_bytes, ps.bytes
 	sync.mutex_unlock(&ps.mutex)
+	applied := true
 	for op in ps.run_ops {
 		k := int(op.key) - 1
 		switch op.kind {
 		case .Make:
 			if k >= len(ps.images) do resize(&ps.images, k + 1)
 			ps.images[k], _ = vg.create_image_empty(c, op.rect[2], op.rect[3], .RGBA8)
+			applied = false
 		case .Write:
+			if !applied {
+				_ = vg.renderer_apply_canvas(vgr, c)
+				applied = true
+			}
 			w, h := op.rect[2], op.rect[3]
-			_ = vg.update_image(c, ps.images[k], vg.image_source_rgba(ps.run_bytes[op.bytes:][:int(w * h * 4)], w, h), op.rect[0], op.rect[1])
+			_ = vg.renderer_update_image(vgr, ps.images[k], vg.image_source_rgba(ps.run_bytes[op.bytes:][:int(w * h * 4)], w, h), op.rect[0], op.rect[1])
 		case .Free:
 			append(&ps.freeing, op.key)
 		}

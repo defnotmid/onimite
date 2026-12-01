@@ -148,8 +148,8 @@ view3d_job_run_software :: proc(job: ^View3d_Job, images: ^vg.Image_Store) {
 	sync.shared_lock(&job.media.lock)
 	defer sync.shared_unlock(&job.media.lock)
 	pixels_of :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> []u8 {
-		e := vg.image_store_get(images, id)
-		return e.image.pixels if e != nil else nil
+		e, ok := vg.image_store_get(images, id)
+		return e.image.pixels if ok else nil
 	}
 	v, sw := job.media, job.software
 	for b in job.videos {
@@ -197,7 +197,7 @@ view3d_gpu_ready :: proc(g: ^View3d_Gpu) -> bool {
 }
 
 // What blurring a frame drawn on the GPU by its motion needs, kept by
-// whoever draws frames there (a renderer, or a render's players, one frame
+// whoever draws frames there (a renderer, or a render's player, one frame
 // at a time): o3d's tables, and the frame as light and blurred
 // (LIGHT_FORMAT) at its size.
 Frame_Blur_Gpu :: struct {

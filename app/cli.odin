@@ -453,8 +453,11 @@ contact_sheet :: proc(app: ^App_State, out: string, pixels: []u8, cw, ch: u32, l
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
 	defer vg.software_backend_destroy(&sw)
+	vgr: vg.Renderer
+	vg.renderer_init(&vgr, vg.software_backend(&sw))
+	defer vg.renderer_destroy(&vgr)
 	sheet: vg.Canvas
-	vg.canvas_init(&sheet, vg.software_backend(&sw))
+	vg.canvas_init(&sheet, vg.renderer_target(&vgr))
 	defer vg.canvas_destroy(&sheet)
 	vg.set_size(&sheet, sheet_w, sheet_h)
 	vg.clear_rect(&sheet, 0, 0, sheet_w, sheet_h, vg.rgb(24, 24, 27))
@@ -478,7 +481,7 @@ contact_sheet :: proc(app: ^App_State, out: string, pixels: []u8, cw, ch: u32, l
 		vg.fill_path(&sheet, &path, p)
 		fill_text(&sheet, &app.media.fonts, &layout, &path, labels[i], x + 6, y + f32(ch) + f32(label_h) * 3 / 4, f32(label_h) * 3 / 5, vg.rgb(244, 244, 245))
 	}
-	vg.flush(&sheet)
+	_ = vg.renderer_flush(&vgr, &sheet)
 	for img in images {
 		vg.delete_image(&sheet, img)
 	}
@@ -950,7 +953,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 	}
 
 	// Frames are built by builders on the pool (builders.odin) and taken in
-	// order here, where one player per builder plays them: on the GPU
+	// order here, where one vg.Renderer plays them all: on the GPU
 	// (converted to NV12 there and read back pipelined, or read back as RGBA
 	// for PNGs and transparent video), or on one software backend whose
 	// bands run on the pool (converted to I420 here, with alpha for
@@ -990,33 +993,34 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		om.cpu_drawing_destroy(&cpu)
 		vg.software_backend_destroy(&sw)
 	}
+	// What draws every builder's frames, on this thread; destroyed after
+	// the builders' canvases, before the backend.
+	vgr: vg.Renderer
+	vg.renderer_init(&vgr, backend)
+	defer vg.renderer_destroy(&vgr)
+	run.renderer = &vgr
 	// No frame is in flight yet: pins left by an earlier render go.
 	om.media_evict(&app.media)
 	builders: Builder_Set
 	builder_set_init(&builders, &run, pool, start, end, om.frame_has_feedback(r, start))
 	defer builder_set_destroy(&builders)
 
-	shared: vg.Shared_Images
-	vg.shared_images_init(&shared, backend)
-	players := make([]om.Frame_Player, len(builders.builders))
-	// Motion blur on the CPU: the players blur each frame as they draw it,
-	// one at a time, with one blur.
+	player: om.Frame_Player
+	// Motion blur: the player blurs each frame as it draws it.
 	blur: om.Frame_Blur
 	blur_gpu: om.Frame_Blur_Gpu
 	defer om.frame_blur_destroy(&blur)
 	defer if blur_gpu.color != 0 {
 		om.frame_blur_gpu_destroy(&app.gpu3d, &blur_gpu)
 	}
-	for &p in players {
-		om.frame_player_init(&p, backend, &app.media, &shared)
-		if !r.is_software {
-			p.gpu3d = &app.gpu3d
-			if om.motion_blur_used(r.video, r.ctx.timeline) {
-				p.blur_gpu, p.blur_size = &blur_gpu, {r.width, r.height}
-			}
-		} else if om.motion_blur_used(r.video, r.ctx.timeline) {
-			p.software, p.blur, p.blur_pool = &sw, &blur, pool
+	om.frame_player_init(&player, &vgr, &app.media)
+	if !r.is_software {
+		player.gpu3d = &app.gpu3d
+		if om.motion_blur_used(r.video, r.ctx.timeline) {
+			player.blur_gpu, player.blur_size = &blur_gpu, {r.width, r.height}
 		}
+	} else if om.motion_blur_used(r.video, r.ctx.timeline) {
+		player.software, player.blur, player.blur_pool = &sw, &blur, pool
 	}
 	png_jobs: []Png_Job
 	if as_png {
@@ -1039,11 +1043,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		if gpu_yuv {
 			enc.gpu_nv12_destroy(&yuv)
 		}
-		for &p in players {
-			om.frame_player_destroy(&p)
-		}
-		delete(players)
-		vg.shared_images_destroy(&shared)
+		om.frame_player_destroy(&player)
 	}
 	// Texture keys of the images each frame's eviction freed.
 	evicted := make([dynamic]u64)
@@ -1060,14 +1060,14 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		}
 		switch {
 		case as_png:
-			om.play_frame(&players[k], &done.record)
+			om.play_frame(&player, &done.record)
 			j := &png_jobs[(f - start) % len(png_jobs)]
 			om.pool_join(&j.job)
 			if j.failed {
 				failed = {code = .Write, path = strings.clone(j.path, fa)}
 				break
 			}
-			shot, err := vg.player_screenshot(&players[k].player)
+			shot, err := vg.renderer_screenshot(&vgr)
 			if err != nil {
 				failed = {code = .Read_Back, n = f, gpu = err}
 				break
@@ -1083,7 +1083,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 			// The frame, its motion blur and its conversion are one submit.
 			texture, recorder := enc.gpu_nv12_begin(&yuv)
 			target := vgg.Output{texture = texture, format = .RGBA8_Unorm, width = r.width, height = r.height, recorder = recorder}
-			om.play_frame(&players[k], &done.record, vgg.output(&target))
+			om.play_frame(&player, &done.record, vgg.output(&target))
 			err := enc.gpu_nv12_submit(&yuv, f)
 			if err == nil {
 				err = enc.gpu_nv12_feed(&yuv, &e, wait = false)
@@ -1094,10 +1094,10 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		case:
 			// On the CPU, transparent, or a GPU with no compute pass:
 			// converted here.
-			om.play_frame(&players[k], &done.record)
+			om.play_frame(&player, &done.record)
 			pixels := sw.pixels
 			if !r.is_software {
-				shot, err := vg.player_screenshot(&players[k].player, context.temp_allocator)
+				shot, err := vg.renderer_screenshot(&vgr, context.temp_allocator)
 				if err != nil {
 					failed = {code = .Read_Back, n = f, gpu = err}
 					break
@@ -1121,11 +1121,11 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		}
 		om.frame_record_clear_diagnostics(&done.record)
 		// Frames up to `f` are played (GPU) or drawn (CPU): images used
-		// only by them may go, their shared textures with them.
+		// only by them may go, their keyed textures with them.
 		clear(&evicted)
 		om.media_evict(&app.media, f + 1, &evicted)
 		for key in evicted {
-			vg.shared_images_remove(&shared, key)
+			vg.renderer_release(&vgr, key)
 		}
 		free_all(context.temp_allocator)
 		om.pool_drain_done(pool)

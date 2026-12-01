@@ -23,6 +23,8 @@ Renderer :: struct {
 	surface_format: gpu.Format,
 	// 0: headless, with nothing to show the CPU's frames in.
 	window:         win.Window,
+	// What draws the window's canvas (the caller's, on its backend).
+	vgr:            ^vg.Renderer,
 	// What other threads draw for the window (image_borrow).
 	pictures:       ^Pictures,
 	fb_w, fb_h:     u32,
@@ -35,12 +37,27 @@ Renderer :: struct {
 	recorders:      [2]gpu.Recorder,
 	ready:          bool,
 	next:           int,
-	// onimite: images showing textures made elsewhere (the worker's video
-	// frame, thumbnails, band strips; image_borrow), pointed at this frame's
-	// textures in order: the first `shown` drawn this frame.
-	borrowed:       [dynamic]vg.Image_Id,
-	shown:          int,
+	// onimite: the texture pictures made elsewhere that the canvas names
+	// (the worker's video frame, thumbnails, band strips; image_borrow), by
+	// picture, and whether this frame drew each: one it didn't goes at its
+	// end (end_frame), before the texture can be.
+	borrowed:       [dynamic]Borrowed,
 }
+
+// A texture picture bound to the window's vg.Renderer under its key, and
+// the canvas's image naming it.
+@(private)
+Borrowed :: struct {
+	key:   u64,
+	id:    vg.Image_Id,
+	flags: vg.Image_Flags,
+	used:  bool,
+}
+
+// The keys of the texture pictures the window's vg.Renderer borrows, apart
+// from the media images' (decode keys) and ovg's own (SVG and Lottie).
+@(private)
+PICTURE_KEYS :: u64(1) << 62
 
 // What failed to set up the preview's drawing (onimite).
 Error :: enum u8 {
@@ -51,8 +68,8 @@ Error :: enum u8 {
 	Font,
 }
 
-init :: proc(r: ^Renderer, device: ^gpu.Device, surface: gpu.Surface, window: win.Window, pictures: ^Pictures) {
-	r.device, r.surface, r.window, r.pictures = device, surface, window, pictures
+init :: proc(r: ^Renderer, vgr: ^vg.Renderer, device: ^gpu.Device, surface: gpu.Surface, window: win.Window, pictures: ^Pictures) {
+	r.vgr, r.device, r.surface, r.window, r.pictures = vgr, device, surface, window, pictures
 	if device != nil {
 		r.surface_format = gpu.surface_format(device, surface)
 		r.ready = true
@@ -81,7 +98,9 @@ begin_frame :: proc(r: ^Renderer, c: ^vg.Canvas, w, h: u32) -> vg.Image_Id {
 		vg.realloc_image(c, r.frame, w, h, .RGBA8, {.Premultiplied})
 	}
 	r.fb_w, r.fb_h = w, h
-	r.shown = 0
+	for &b in r.borrowed {
+		b.used = false
+	}
 	return r.frame
 }
 
@@ -94,18 +113,20 @@ begin_frame :: proc(r: ^Renderer, c: ^vg.Canvas, w, h: u32) -> vg.Image_Id {
 end_frame :: proc(r: ^Renderer, c: ^vg.Canvas) -> (flush_ns: i64, shown: bool) {
 	t0 := time.tick_now()
 	if r.device == nil {
-		vg.flush(c)
+		_ = vg.renderer_flush(r.vgr, c)
 		flush_ns = i64(time.tick_diff(t0, time.tick_now()))
 		// The frame image's pixels (premultiplied over an opaque background),
 		// copied into the window's.
-		if src, ok := vg.software_backend_image(c, r.frame); ok {
+		if src, ok := vg.renderer_image_pixels(r.vgr, r.frame); ok {
 			shown = show_pixels(r, src)
 		}
+		borrowed_sweep(r, c)
 		pictures_after_frame(r.pictures, c)
 		return
 	}
 	if !r.ready {
-		vg.flush(c)
+		_ = vg.renderer_flush(r.vgr, c)
+		borrowed_sweep(r, c)
 		return i64(time.tick_diff(t0, time.tick_now())), false
 	}
 	rec := &r.recorders[r.next]
@@ -119,15 +140,16 @@ end_frame :: proc(r: ^Renderer, c: ^vg.Canvas) -> (flush_ns: i64, shown: bool) {
 		w, h := gpu.texture_size(r.device, image)
 		draw_frame_over_screen(r, c, f32(w), f32(h))
 		out := vgg.Output{texture = image, format = r.surface_format, width = w, height = h, recorder = rec}
-		vg.flush(c, vgg.output(&out))
+		_ = vg.renderer_flush(r.vgr, c, vgg.output(&out))
 		shown = true
 	} else {
-		vg.flush(c)
+		_ = vg.renderer_flush(r.vgr, c)
 	}
 	flush_ns = i64(time.tick_diff(t0, time.tick_now()))
 	if ok {
 		_ = gpu.submit(rec)
 	}
+	borrowed_sweep(r, c)
 	pictures_after_frame(r.pictures, c)
 	return
 }
@@ -166,27 +188,61 @@ show_pixels :: proc(r: ^Renderer, src: vg.Image_Source) -> bool {
 // returns it as tightly packed RGBA8 (for smoke tests and screenshots
 // without a compositor).
 end_frame_capture :: proc(r: ^Renderer, c: ^vg.Canvas, allocator := context.allocator) -> (pixels: []u8, ok: bool) {
-	vg.flush(c)
+	_ = vg.renderer_flush(r.vgr, c)
+	borrowed_sweep(r, c)
 	pictures_after_frame(r.pictures, c)
-	read, err := vg.read_image(c, r.frame, allocator)
+	read, err := vg.renderer_read_image(r.vgr, r.frame, allocator)
 	return read, err == nil
 }
 
 // onimite: picture `p` (made on another thread) as an image to paint with
-// vg.paint_image: a texture as the next of the frame's borrowed images, a
-// software picture as its own image (pictures_run wrote it).
+// vg.paint_image, sampled by `flags`: a texture bound under the picture's
+// key on its first frame, a software picture as its own image (pictures_run
+// wrote it).
 image_borrow :: proc(r: ^Renderer, c: ^vg.Canvas, p: Picture, flags: vg.Image_Flags = {}) -> vg.Image_Id {
 	if p.texture == 0 {
 		if p.key == 0 || int(p.key) > len(r.pictures.images) do return {}
 		id := r.pictures.images[p.key - 1]
 		if info, ok := vg.image_info(c, id); ok && info.flags != flags {
-			info.flags = flags
-			vg.image_set_info(c, id, info)
+			vg.image_set_flags(c, id, flags)
 		}
 		return id
 	}
-	if r.shown == len(r.borrowed) do append(&r.borrowed, vg.Image_Id{})
-	r.borrowed[r.shown] = vgg.image_borrow_texture(c, r.borrowed[r.shown], p.texture, p.size.x, p.size.y, .RGBA8, flags)
-	r.shown += 1
-	return r.borrowed[r.shown - 1]
+	key := PICTURE_KEYS | p.serial
+	for &b in r.borrowed {
+		if b.key == key {
+			if b.flags != flags {
+				vg.image_set_flags(c, b.id, flags)
+				b.flags = flags
+			}
+			b.used = true
+			return b.id
+		}
+	}
+	vgg.borrow_texture(r.vgr, key, p.texture, {width = p.size.x, height = p.size.y, format = .RGBA8})
+	id, err := vg.create_image_shared_empty(c, key, p.size.x, p.size.y, .RGBA8, flags)
+	if err != nil {
+		vg.renderer_release(r.vgr, key)
+		return {}
+	}
+	append(&r.borrowed, Borrowed{key = key, id = id, flags = flags, used = true})
+	return id
+}
+
+// The texture pictures this frame didn't draw: the canvas lets go of their
+// images and the renderer of their textures (the picture's owner destroys
+// the texture once the work that sampled it is done).
+@(private = "file")
+borrowed_sweep :: proc(r: ^Renderer, c: ^vg.Canvas) {
+	kept := 0
+	for b in r.borrowed {
+		if b.used {
+			r.borrowed[kept] = b
+			kept += 1
+		} else {
+			vg.delete_image(c, b.id)
+			vg.renderer_release(r.vgr, b.key)
+		}
+	}
+	resize(&r.borrowed, kept)
 }

@@ -704,8 +704,11 @@ write_waveform :: proc(app: ^App_State, r: ^om.Renderer, path: string, l, right,
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
 	defer vg.software_backend_destroy(&sw)
+	vgr: vg.Renderer
+	vg.renderer_init(&vgr, vg.software_backend(&sw))
+	defer vg.renderer_destroy(&vgr)
 	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw))
+	vg.canvas_init(&c, vg.renderer_target(&vgr))
 	defer vg.canvas_destroy(&c)
 	vg.set_size(&c, W, H)
 	vg.clear_rect(&c, 0, 0, W, H, vg.rgb(24, 24, 27))
@@ -821,7 +824,7 @@ write_waveform :: proc(app: ^App_State, r: ^om.Renderer, path: string, l, right,
 	}
 	fill_text(&c, fonts, &layout, &p, "waveform (blue), momentary loudness -60..0 LUFS (pink), scenes (purple), track starts (yellow), onsets (white ticks), cues (green)", 8, H - 30, 12, vg.rgb(161, 161, 170))
 	fill_text(&c, fonts, &layout, &p, "spectrogram: third-octave bands 20 Hz..20 kHz, -100 (dark) .. -10 dBFS (bright)", 8, H - 48, 12, vg.rgb(161, 161, 170))
-	vg.flush(&c)
+	_ = vg.renderer_flush(&vgr, &c)
 	ensure_parent(path)
 	return write_png(path, sw.pixels, W, H)
 }

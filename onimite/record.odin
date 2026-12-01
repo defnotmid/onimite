@@ -7,18 +7,19 @@ import vg "deps:ovg"
 import vggpu "deps:ovg/gpu"
 
 // Frames built on one thread and drawn on another: a recording renderer
-// (`renderer_init(..., recording = true)`) runs the render procs and records
-// the ovg frame on any thread (`record_frame`); a `Frame_Player` on the
-// thread that owns the GPU draws the records in frame order (`play_frame`).
-// Several recording renderers, each with its own script state, can build
-// frames at once while one thread plays them. The pixels are those of
+// (`renderer_init` given a target of the player's vg.Renderer) runs the
+// render procs and records the ovg frame on any thread (`record_frame`); a
+// `Frame_Player` on the thread that owns the backend draws the records in
+// frame order (`play_frame`). Several recording renderers, each with its
+// own script state and its own owner in the player's vg.Renderer, can build
+// frames at once while one thread plays them all. The pixels are those of
 // `render_frame` on the player's backend.
 
 // A clip frame to upload when the frame is played: decoders serve requests
 // in frame order, so recording threads only name the frame.
 Video_Upload :: struct {
 	image:   vg.Image_Id,
-	// GPU players: the plane images the recorded program converts into
+	// On the GPU: the plane images the recorded program converts into
 	// `image` (video_yuv.odin); none: convert on the CPU into `image`.
 	planes:  [4]vg.Image_Id,
 	// The video source's handle and the clip's stream.
@@ -31,7 +32,7 @@ Video_Upload :: struct {
 // flat arrays, reused frame after frame.
 Frame_Record :: struct {
 	frame:       int,
-	canvas:      vg.Recorded_Frame,
+	canvas:      vg.Frame,
 	video:       [dynamic]Video_Upload,
 	// The 3D layers' renders, run on the GPU before the frame is drawn.
 	view3d:      View3d_Jobs,
@@ -52,7 +53,7 @@ frame_record_destroy :: proc(f: ^Frame_Record) {
 		frame_record_destroy(&s)
 	}
 	delete(f.sims)
-	vg.recorded_frame_destroy(&f.canvas)
+	vg.frame_destroy(&f.canvas)
 	delete(f.video)
 	view3d_jobs_destroy(&f.view3d)
 	diagnostics_free(f.diagnostics[:])
@@ -109,11 +110,12 @@ frame_record_clear_diagnostics :: proc(f: ^Frame_Record) {
 	clear(&f.diagnostics)
 }
 
-// Draws one recording renderer's frames with a backend: an ovg player
-// (the renderer's images and programs, same ids) plus the clip frames the
-// records ask for.
+// Draws recording renderers' frames, in order, with the vg.Renderer whose
+// targets they record against (it holds every renderer's images and
+// programs under their own ids, and the keyed media images once for all),
+// plus the clip frames the records ask for. The vg.Renderer is the owner's.
 Frame_Player :: struct {
-	player: vg.Player,
+	renderer: ^vg.Renderer,
 	media:  ^Media,
 	// The GPU the records' 3D layers render on (set by the owner after
 	// `frame_player_init`; nil on the CPU, where they come drawn).
@@ -122,28 +124,25 @@ Frame_Player :: struct {
 	// unchanged frame is not uploaded again.
 	images: [dynamic]vg.Image_Id,
 	shown:  [dynamic]int,
-	// Software players: the frame converted on the CPU before its upload.
+	// On the CPU: the frame converted before its upload.
 	rgba:   [dynamic]u8,
 	// Motion blur on the CPU (set by the owner when the video's shutter is
-	// open): the backend the player draws on, the blur its players share
-	// (they play one frame at a time) and the pool it runs on.
+	// open): the backend the player draws on, its blur and the pool it runs
+	// on.
 	software:  ^vg.Software_Backend,
 	blur:      ^Frame_Blur,
 	blur_pool: ^thread.Pool,
-	// The same on the GPU: the blur the players share and the frame's size
-	// (on `gpu3d`'s device, the backend's).
+	// The same on the GPU: the blur and the frame's size (on `gpu3d`'s
+	// device, the backend's).
 	blur_gpu:  ^Frame_Blur_Gpu,
 	blur_size: [2]u32,
 }
 
-// `shared` holds the media images every player of a render shares.
-frame_player_init :: proc(p: ^Frame_Player, backend: vg.Backend, media: ^Media, shared: ^vg.Shared_Images) {
-	p^ = {media = media}
-	vg.player_init(&p.player, backend, shared)
+frame_player_init :: proc(p: ^Frame_Player, renderer: ^vg.Renderer, media: ^Media) {
+	p^ = {renderer = renderer, media = media}
 }
 
 frame_player_destroy :: proc(p: ^Frame_Player) {
-	vg.player_destroy(&p.player)
 	delete(p.images)
 	delete(p.shown)
 	delete(p.rgba)
@@ -163,7 +162,16 @@ play_frame_images :: proc(p: ^Frame_Player, f: ^Frame_Record) {
 	for &s in f.sims[:f.sim_count] {
 		play_frame(p, &s)
 	}
-	vg.player_apply(&p.player, &f.canvas)
+	failures: [dynamic]vg.Render_Failure
+	failures.allocator = context.temp_allocator
+	if vg.renderer_apply(p.renderer, &f.canvas, &failures) != nil {
+		// (named by the recording renderer when it can: not here)
+		for fail in failures {
+			d := render_failure_diagnostic(fail, "")
+			d.severity, d.frame = .Error, f.frame
+			append(&f.diagnostics, d)
+		}
+	}
 	for up in f.video {
 		play_video_upload(p, f, up)
 	}
@@ -179,13 +187,13 @@ play_frame_images :: proc(p: ^Frame_Player, f: ^Frame_Record) {
 
 // The second half of `play_frame`: draws the record with the backend.
 play_frame_draw :: proc(p: ^Frame_Player, f: ^Frame_Record, output: vg.Render_Output = 0) {
-	vg.player_render(&p.player, &f.canvas, output)
+	vg.renderer_draw(p.renderer, &f.canvas, output)
 	if p.blur != nil && p.software != nil {
 		frame_blur_software(p.blur, p.software, p.blur_pool)
 	}
 	if p.blur_gpu != nil && p.gpu3d != nil {
 		out := (^vggpu.Output)(uintptr(output))
-		if err := frame_blur_gpu(p.gpu3d, p.blur_gpu, (^vggpu.Gpu_Backend)(p.player.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, p.blur_size); err != nil {
+		if err := frame_blur_gpu(p.gpu3d, p.blur_gpu, (^vggpu.Gpu_Backend)(p.renderer.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, p.blur_size); err != nil {
 			append(&f.diagnostics, Diagnostic{severity = .Error, code = .View3d_Render, frame = f.frame, o3d = err})
 		}
 	}
@@ -234,7 +242,7 @@ play_video_upload :: proc(p: ^Frame_Player, f: ^Frame_Record, up: Video_Upload) 
 	if vg.image_id_valid(up.planes[0]) {
 		sources := video_plane_sources(frame)
 		for id, i in up.planes {
-			if vg.image_id_valid(id) && vg.player_update_image(&p.player, id, sources[i], 0, 0) != nil {
+			if vg.image_id_valid(id) && vg.renderer_update_image(p.renderer, id, sources[i], 0, 0) != nil {
 				return
 			}
 		}
@@ -243,7 +251,7 @@ play_video_upload :: proc(p: ^Frame_Player, f: ^Frame_Record, up: Video_Upload) 
 	}
 	resize(&p.rgba, frame.width * frame.height * 4)
 	src.to_rgba(src.data, frame, p.rgba[:])
-	if vg.player_update_image(&p.player, up.image, vg.image_source_rgba(p.rgba[:], u32(frame.width), u32(frame.height)), 0, 0) == nil {
+	if vg.renderer_update_image(p.renderer, up.image, vg.image_source_rgba(p.rgba[:], u32(frame.width), u32(frame.height)), 0, 0) == nil {
 		p.shown[k] = frame.index
 	}
 }

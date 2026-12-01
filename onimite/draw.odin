@@ -29,6 +29,10 @@ Renderer :: struct {
 	scale:     f32,
 	ctx:       Context,
 	canvas:    vg.Canvas,
+	// What draws the canvas when it isn't recording (render_frame): this
+	// renderer's own, on the backend given to `renderer_init` or `software`.
+	// A recording canvas's frames go to the `Frame_Player`'s instead.
+	vgr:       vg.Renderer,
 	software:  vg.Software_Backend,
 	// True when drawing with the built-in software backend.
 	is_software: bool,
@@ -124,9 +128,10 @@ Renderer :: struct {
 }
 
 // Prepares a renderer drawing with `backend`, or with the software backend
-// when `backend` is nil, or, with `recording`, one that records frames on
-// any thread for a `Frame_Player` to draw with its backend (record.odin).
-renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1, backend: Maybe(vg.Backend) = nil, recording := false) -> Error {
+// when `backend` is nil, or, given `target` (the `Frame_Player`'s
+// vg.renderer_target, taken on its thread), one that records frames on any
+// thread for that player to draw (record.odin).
+renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1, backend: Maybe(vg.Backend) = nil, target: Maybe(vg.Target) = nil) -> Error {
 	r.video = video
 	r.media = media
 	r.scale = scale
@@ -142,16 +147,19 @@ renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1
 		return .Render_Failed
 	}
 	b, has_backend := backend.?
+	t, recording := target.?
 	switch {
 	case recording:
-		vg.canvas_init_recording(&r.canvas)
+		vg.canvas_init(&r.canvas, t)
 		r.recording = true
 	case !has_backend:
 		vg.software_backend_init(&r.software)
-		vg.canvas_init(&r.canvas, vg.software_backend(&r.software))
+		vg.renderer_init(&r.vgr, vg.software_backend(&r.software))
+		vg.canvas_init(&r.canvas, vg.renderer_target(&r.vgr))
 		r.is_software = true
 	case:
-		vg.canvas_init(&r.canvas, b)
+		vg.renderer_init(&r.vgr, b)
+		vg.canvas_init(&r.canvas, vg.renderer_target(&r.vgr))
 	}
 	r.images = make(map[string]Canvas_Image)
 	r.shader_state.feedback.drawn = NO_FRAME
@@ -177,7 +185,11 @@ renderer_destroy :: proc(r: ^Renderer) {
 	}
 	delete(r.lottie_docs)
 	delete(r.lottie_renderers)
+	// The canvas, then what drew it, then its backend.
 	vg.canvas_destroy(&r.canvas)
+	if !r.recording {
+		vg.renderer_destroy(&r.vgr)
+	}
 	if r.is_software {
 		vg.software_backend_destroy(&r.software)
 	}
@@ -239,7 +251,7 @@ render_frame :: proc(r: ^Renderer, index: int, output: vg.Render_Output = 0, rea
 	}
 	if r.shutter > 0 && r.gpu3d != nil {
 		out := (^vggpu.Output)(uintptr(output))
-		if err := frame_blur_gpu(r.gpu3d, &r.blur_gpu, (^vggpu.Gpu_Backend)(r.canvas.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, {r.width, r.height}); err != nil {
+		if err := frame_blur_gpu(r.gpu3d, &r.blur_gpu, (^vggpu.Gpu_Backend)(r.vgr.backend.data), out.recorder if out != nil else nil, out.texture if out != nil else 0, {r.width, r.height}); err != nil {
 			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
 		}
 	}
@@ -247,7 +259,7 @@ render_frame :: proc(r: ^Renderer, index: int, output: vg.Render_Output = 0, rea
 		return nil
 	}
 	delete(r.readback.pixels)
-	r.readback, _ = vg.screenshot(&r.canvas)
+	r.readback, _ = vg.renderer_screenshot(&r.vgr)
 	return r.readback.pixels
 }
 
@@ -315,6 +327,7 @@ drop_evicted_images :: proc(r: ^Renderer) {
 	for name, e in r.images {
 		if stale(r, name, e) {
 			vg.delete_image(&r.canvas, e.id)
+			media_key_release(r, e.key)
 			key, _ := delete_key(&r.images, name)
 			delete(key)
 		}
@@ -323,10 +336,22 @@ drop_evicted_images :: proc(r: ^Renderer) {
 		if stale(r, name, e) {
 			if vg.image_id_valid(e.id) {
 				vg.delete_image(&r.canvas, e.id)
+				media_key_release(r, e.key | 1)
 			}
 			key, _ := delete_key(&r.shader_state.premultiplied, name)
 			delete(key)
 		}
+	}
+}
+
+// A direct renderer's media image texture under `key` (a decode's, `| 1`
+// for its premultiplied copy) goes once its canvas image is deleted: the
+// frames that drew it are done. A recording renderer's stay until the
+// render loop releases the keys of evicted decodes after the frames using
+// them are played (media_evict's `evicted`).
+media_key_release :: proc(r: ^Renderer, key: u64) {
+	if !r.recording {
+		vg.renderer_release(&r.vgr, key)
 	}
 }
 
@@ -359,8 +384,55 @@ render_node :: proc(r: ^Renderer, i: i32, box: vg.Rect, pw, ph: u32) -> []u8 {
 		return r.software.pixels
 	}
 	delete(r.readback.pixels)
-	r.readback, _ = vg.screenshot(c)
+	r.readback, _ = vg.renderer_screenshot(&r.vgr)
 	return r.readback.pixels
+}
+
+// Draws a direct renderer's canvas with its vg.Renderer into `output` and
+// reports what that renderer couldn't make for it: a canvas learns of a
+// failed image or program only when its work is applied.
+@(private)
+canvas_flush :: proc(r: ^Renderer, output: vg.Render_Output = 0) {
+	failures: [dynamic]vg.Render_Failure
+	failures.allocator = context.temp_allocator
+	if vg.renderer_flush(&r.vgr, &r.canvas, output, &failures) != nil {
+		for f in failures {
+			report(&r.ctx, .Error, render_failure_diagnostic(f, render_failure_name(r, f)))
+		}
+	}
+}
+
+// What a failed creation reports: a shader that won't load, or an image
+// that won't upload, named when known (`name`).
+render_failure_diagnostic :: proc(f: vg.Render_Failure, name: string) -> Diagnostic {
+	code := Diagnostic_Code.Shader_Load if vg.program_id_valid(f.program) else Diagnostic_Code.Image_Upload
+	return {code = code, name = name, gpu = f.error}
+}
+
+// The shader label or media image name a failed creation was made for, as
+// renderer `r` made it ("" when it is neither: a layer, a clip frame).
+render_failure_name :: proc(r: ^Renderer, f: vg.Render_Failure) -> string {
+	if vg.program_id_valid(f.program) {
+		for passes, i in r.shader_state.programs {
+			for id in passes {
+				if id == f.program {
+					return r.ctx.shaders.labels[i]
+				}
+			}
+		}
+		return ""
+	}
+	for name, e in r.images {
+		if e.id == f.image {
+			return name
+		}
+	}
+	for name, e in r.shader_state.premultiplied {
+		if e.id == f.image {
+			return name
+		}
+	}
+	return ""
 }
 
 // Draws the canvas into `output`, after the frame's 3D renders on the GPU,
@@ -369,13 +441,13 @@ render_node :: proc(r: ^Renderer, i: i32, box: vg.Rect, pw, ph: u32) -> []u8 {
 flush_frame :: proc(r: ^Renderer, output: vg.Render_Output) {
 	jobs := &r.view3d.jobs
 	if jobs.count == 0 {
-		vg.flush(&r.canvas, output)
+		canvas_flush(r, output)
 		return
 	}
 	list := jobs.list[:jobs.count]
 	if r.gpu3d == nil {
 		// the CPU renders them at their rows (`view3d_job_run_software`)
-		vg.flush(&r.canvas, output)
+		canvas_flush(r, output)
 		jobs.count = 0
 		return
 	}
@@ -383,7 +455,7 @@ flush_frame :: proc(r: ^Renderer, output: vg.Render_Output) {
 	if err != nil {
 		report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
 	}
-	vg.flush(&r.canvas, output)
+	canvas_flush(r, output)
 	if locked {
 		if err := view3d_gpu_done(&r.media.view3d, list); err != nil {
 			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})

@@ -184,7 +184,7 @@ motion_opened :: proc(r: ^Renderer, i: int) -> vg.Transform2D {
 }
 
 // What blurring a 2D frame by its motion needs on the CPU, kept by whoever
-// draws frames there (a renderer, or a render's players, which draw one at
+// draws frames there (a renderer, or a render's player, which draws one at
 // a time): o3d's tile tables and the frame as light (`color`) and blurred.
 Frame_Blur :: struct {
 	tables:     o3d.Motion_Tables,

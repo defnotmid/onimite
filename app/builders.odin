@@ -2,6 +2,7 @@ package onimite_app
 
 import "base:runtime"
 import "core:thread"
+import vg "deps:ovg"
 import om "../onimite"
 import script "../script"
 
@@ -47,6 +48,9 @@ Builder :: struct {
 	run:      ^Build_Run,
 	script:   script.Script,
 	renderer: om.Renderer,
+	// Its canvas's owner in the loop's vg.Renderer (taken on the loop's
+	// thread by builder_set_init).
+	target:   vg.Target,
 	// The frame being built and the slot it goes into.
 	frame:    int,
 	slot:     int,
@@ -75,11 +79,14 @@ Build_Run :: struct {
 	media:        ^om.Media,
 	scale:        f32,
 	software:     bool,
-	// The GPU the players render 3D layers on (nil: the builders draw them).
+	// The GPU the player renders 3D layers on (nil: the builders draw them).
 	gpu3d:        ^om.View3d_Gpu,
 	// CPU renders: what the loop draws every builder's frames with (the
 	// shaders' shading, 3D), set as each builder's renderer's.
 	cpu:          ^om.Cpu_Drawing,
+	// What the loop draws every builder's frames with (one for the render,
+	// on the loop's thread): each builder's canvas is a target of it.
+	renderer:     ^vg.Renderer,
 }
 
 Scout :: struct {
@@ -87,6 +94,8 @@ Scout :: struct {
 	run:      ^Build_Run,
 	script:   script.Script,
 	renderer: om.Renderer,
+	// (Its canvas is never taken: it records nothing that plays.)
+	target:   vg.Target,
 	ready:    bool,
 	failed:   bool,
 	frame:    int,
@@ -111,15 +120,17 @@ Builder_Set :: struct {
 
 // Up to one builder per pool worker (the loop's thread plays and encodes),
 // one with no pool; never more than frames. `ordered`: the first frame has
-// multipass shaders, so one builder builds them all.
+// multipass shaders, so one builder builds them all. Call on the thread of
+// `run.renderer`: it takes each builder's and the scout's target.
 builder_set_init :: proc(s: ^Builder_Set, run: ^Build_Run, pool: ^thread.Pool, start, end: int, ordered := false) {
 	n := clamp(om.pool_count(pool) if pool != nil else 1, 1, max(end - start, 1))
 	s^ = {pool = pool, builders = make([]Builder, n), order = make([]int, n), next = start, end = end}
 	for &b in s.builders {
 		b.run = run
 		b.job.procedure = builder_task
+		b.target = vg.renderer_target(run.renderer)
 	}
-	s.scout = {run = run, frame = start}
+	s.scout = {run = run, frame = start, target = vg.renderer_target(run.renderer)}
 	s.scout.job.procedure = scout_task
 	if ordered {
 		builder_set_lead(s, 0)
@@ -237,7 +248,7 @@ scout_task :: proc(job: ^om.Pool_Job) {
 			sc.failed = true
 			return
 		}
-		if om.renderer_init(&sc.renderer, &sc.script.video, run.media, run.scale, nil, recording = true) != nil {
+		if om.renderer_init(&sc.renderer, &sc.script.video, run.media, run.scale, nil, target = sc.target) != nil {
 			sc.failed = true
 			return
 		}
@@ -267,7 +278,7 @@ builder_setup :: proc(b: ^Builder) -> bool {
 		b.failure = {code = .Script, script = b.script.failure}
 		return false
 	}
-	if err := om.renderer_init(&b.renderer, &b.script.video, run.media, run.scale, nil, recording = true); err != nil {
+	if err := om.renderer_init(&b.renderer, &b.script.video, run.media, run.scale, nil, target = b.target); err != nil {
 		b.failure = {code = .Renderer, render = err}
 		return false
 	}

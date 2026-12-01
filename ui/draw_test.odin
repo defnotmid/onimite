@@ -9,6 +9,33 @@ import "core:testing"
 
 // A pixel of a 100-pixel-wide software target.
 @(private)
+// A software backend, the vg.Renderer that draws it and a canvas of that
+// renderer, made in that order and destroyed in reverse: what a test draws
+// the UI on (test_flush draws a frame).
+Test_Target :: struct {
+	sw:  vg.Software_Backend,
+	vgr: vg.Renderer,
+	c:   vg.Canvas,
+}
+
+test_target_init :: proc(tt: ^Test_Target) {
+	vg.software_backend_init(&tt.sw)
+	vg.renderer_init(&tt.vgr, vg.software_backend(&tt.sw))
+	vg.canvas_init(&tt.c, vg.renderer_target(&tt.vgr))
+}
+
+test_target_destroy :: proc(tt: ^Test_Target) {
+	vg.canvas_destroy(&tt.c)
+	vg.renderer_destroy(&tt.vgr)
+	vg.software_backend_destroy(&tt.sw)
+}
+
+// Draws what the Test_Target's canvas `c` recorded.
+test_flush :: proc(c: ^vg.Canvas) {
+	tt := container_of(c, Test_Target, "c")
+	_ = vg.renderer_flush(&tt.vgr, c)
+}
+
 pixel_at :: proc(sw: ^vg.Software_Backend, x, y: int) -> [3]u8 {
 	i := (y * 100 + x) * 4
 	return {sw.pixels[i], sw.pixels[i + 1], sw.pixels[i + 2]}
@@ -26,11 +53,8 @@ test_box :: proc(s: ^State, flags: Box_Flags, key: string, r: [4]f32, bg: [4]u8)
 @(test)
 test_children_draw_last_to_first_border_after :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	build_begin(&s)
 	parent := test_box(&s, {.Draw_Background, .Draw_Border}, "parent", {10, 10, 80, 80}, {200, 0, 0, 255})
@@ -40,14 +64,14 @@ test_children_draw_last_to_first_border_after :: proc(t: ^testing.T) {
 	test_box(&s, {.Draw_Background}, "back", {40, 40, 40, 40}, {200, 200, 0, 255})
 	pop_parent(&s)
 	build_end(&s)
-	vg.flush(&c)
-	testing.expect_value(t, pixel_at(&sw, 15, 50), [3]u8{200, 0, 0}) // the parent's background
-	testing.expect_value(t, pixel_at(&sw, 50, 50), [3]u8{0, 200, 0}) // where both lie: the one built first
-	testing.expect_value(t, pixel_at(&sw, 70, 70), [3]u8{200, 200, 0}) // the other
-	testing.expect_value(t, pixel_at(&sw, 50, 9), [3]u8{0, 0, 200}) // the border, outside the rect, over the child crossing it
-	testing.expect_value(t, pixel_at(&sw, 50, 7), [3]u8{0, 200, 0}) // the child past the border
-	testing.expect_value(t, pixel_at(&sw, 15, 10), [3]u8{200, 0, 0}) // the rect's own edge is background
-	testing.expect_value(t, pixel_at(&sw, 5, 5), [3]u8{0, 0, 0}) // the frame's background
+	test_flush(&tt.c)
+	testing.expect_value(t, pixel_at(&tt.sw, 15, 50), [3]u8{200, 0, 0}) // the parent's background
+	testing.expect_value(t, pixel_at(&tt.sw, 50, 50), [3]u8{0, 200, 0}) // where both lie: the one built first
+	testing.expect_value(t, pixel_at(&tt.sw, 70, 70), [3]u8{200, 200, 0}) // the other
+	testing.expect_value(t, pixel_at(&tt.sw, 50, 9), [3]u8{0, 0, 200}) // the border, outside the rect, over the child crossing it
+	testing.expect_value(t, pixel_at(&tt.sw, 50, 7), [3]u8{0, 200, 0}) // the child past the border
+	testing.expect_value(t, pixel_at(&tt.sw, 15, 10), [3]u8{200, 0, 0}) // the rect's own edge is background
+	testing.expect_value(t, pixel_at(&tt.sw, 5, 5), [3]u8{0, 0, 0}) // the frame's background
 }
 
 // An icon fills the square centred in its box, keeping its aspect as RAD's
@@ -55,11 +79,8 @@ test_children_draw_last_to_first_border_after :: proc(t: ^testing.T) {
 @(test)
 test_icons_keep_their_aspect :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	// A square ring, stroked along the 24 unit box's edges.
 	ring := "M2 2 H22 V22 H2 Z"
@@ -72,13 +93,13 @@ test_icons_keep_their_aspect :: proc(t: ^testing.T) {
 	tall := test_box(&s, {.Draw_Icon}, "tall", {0, 30, 20, 70}, {})
 	tall.icon = ring
 	build_end(&s)
-	vg.flush(&c)
+	test_flush(&tt.c)
 	// Its square's left edge, 40 + 20 * 2 / 24 across, and none at the box's.
-	testing.expect(t, pixel_at(&sw, 41, 10).r > 128)
-	testing.expect_value(t, pixel_at(&sw, 2, 10), [3]u8{0, 0, 0})
+	testing.expect(t, pixel_at(&tt.sw, 41, 10).r > 128)
+	testing.expect_value(t, pixel_at(&tt.sw, 2, 10), [3]u8{0, 0, 0})
 	// Down a tall box: its square's top edge at 55 + 20 * 2 / 24, none at the box's top.
-	testing.expect(t, pixel_at(&sw, 10, 56).r > 128)
-	testing.expect_value(t, pixel_at(&sw, 10, 32), [3]u8{0, 0, 0})
+	testing.expect(t, pixel_at(&tt.sw, 10, 56).r > 128)
+	testing.expect_value(t, pixel_at(&tt.sw, 10, 32), [3]u8{0, 0, 0})
 }
 
 // As RAD Debugger's: a Clip box scissors its children to its rect inset a
@@ -86,11 +107,8 @@ test_icons_keep_their_aspect :: proc(t: ^testing.T) {
 @(test)
 test_clip_insets_children_a_pixel :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	build_begin(&s)
 	clip := test_box(&s, {.Draw_Background, .Clip}, "clip", {10, 10, 80, 80}, {200, 0, 0, 255})
@@ -98,12 +116,12 @@ test_clip_insets_children_a_pixel :: proc(t: ^testing.T) {
 	test_box(&s, {.Draw_Background}, "child", {0, 0, 100, 100}, {0, 200, 0, 255})
 	pop_parent(&s)
 	build_end(&s)
-	vg.flush(&c)
-	testing.expect_value(t, pixel_at(&sw, 10, 50), [3]u8{200, 0, 0}) // the rect's first pixel: clipped from the child
-	testing.expect_value(t, pixel_at(&sw, 11, 50), [3]u8{0, 200, 0}) // inside the inset
-	testing.expect_value(t, pixel_at(&sw, 88, 50), [3]u8{0, 200, 0})
-	testing.expect_value(t, pixel_at(&sw, 89, 50), [3]u8{200, 0, 0}) // the rect's last pixel
-	testing.expect_value(t, pixel_at(&sw, 5, 50), [3]u8{0, 0, 0}) // outside
+	test_flush(&tt.c)
+	testing.expect_value(t, pixel_at(&tt.sw, 10, 50), [3]u8{200, 0, 0}) // the rect's first pixel: clipped from the child
+	testing.expect_value(t, pixel_at(&tt.sw, 11, 50), [3]u8{0, 200, 0}) // inside the inset
+	testing.expect_value(t, pixel_at(&tt.sw, 88, 50), [3]u8{0, 200, 0})
+	testing.expect_value(t, pixel_at(&tt.sw, 89, 50), [3]u8{200, 0, 0}) // the rect's last pixel
+	testing.expect_value(t, pixel_at(&tt.sw, 5, 50), [3]u8{0, 0, 0}) // outside
 }
 
 // As RAD Debugger's dr_truncated_fancy_run_list: text wider than its box is
@@ -111,12 +129,9 @@ test_clip_insets_children_a_pixel :: proc(t: ^testing.T) {
 @(test)
 test_text_too_wide_ends_in_an_ellipsis :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
 	font, ok := render.font_load(#load("../assets/fonts/JetBrainsMono-Regular.ttf")); assert(ok); defer render.font_unload(&font)
-	s: State; init(&s, &c, &p, &font); defer destroy(&s)
+	s: State; init(&s, &tt.c, &p, &font); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	ink :: proc(sw: ^vg.Software_Backend, x0, x1: int) -> bool {
 		for y in 0 ..< 100 do for x in x0 ..< x1 do if pixel_at(sw, x, y) != {0, 0, 0} do return true
@@ -127,14 +142,14 @@ test_text_too_wide_ends_in_an_ellipsis :: proc(t: ^testing.T) {
 		set_next_font_size(s, 16); set_next_text_padding(s, 0); set_next_text_color(s, {255, 255, 255, 255})
 		test_box(s, {.Draw_Text} + flags, "MMMMMMMMMMMMMMMMMMMM###label", {10, 40, 60, 20}, {0, 0, 0, 0})
 		build_end(s)
-		vg.flush(c)
+		test_flush(c)
 	}
-	frame(&s, &c, {})
-	testing.expect(t, !ink(&sw, 70, 100), "nothing past the box")
-	testing.expect(t, ink(&sw, 60, 70), "the ellipsis at the box's end")
+	frame(&s, &tt.c, {})
+	testing.expect(t, !ink(&tt.sw, 70, 100), "nothing past the box")
+	testing.expect(t, ink(&tt.sw, 60, 70), "the ellipsis at the box's end")
 	// Kept whole, it runs on past the box.
-	frame(&s, &c, {.Disable_Text_Trunc})
-	testing.expect(t, ink(&sw, 70, 100), "kept whole")
+	frame(&s, &tt.c, {.Disable_Text_Trunc})
+	testing.expect(t, ink(&tt.sw, 70, 100), "kept whole")
 }
 
 // The cut follows the text's order, as Pango, CoreText and Qt elide: a line
@@ -147,12 +162,9 @@ test_text_too_wide_ends_in_an_ellipsis :: proc(t: ^testing.T) {
 @(test)
 test_text_cut_follows_the_text_order :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
 	font, ok := render.font_load(vg.DEFAULT_FONT_DATA); assert(ok); defer render.font_unload(&font)
-	s: State; init(&s, &c, &p, &font); defer destroy(&s)
+	s: State; init(&s, &tt.c, &p, &font); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	frame :: proc(s: ^State, c: ^vg.Canvas, text: string) {
 		build_begin(s)
@@ -160,7 +172,7 @@ test_text_cut_follows_the_text_order :: proc(t: ^testing.T) {
 		box := test_box(s, {.Draw_Text}, "", {10, 40, 60, 20}, {0, 0, 0, 0})
 		box.str = text
 		build_end(s)
-		vg.flush(c)
+		test_flush(c)
 	}
 	// The highest inked row in columns [x0, x1), and the brightest ink there.
 	ink :: proc(sw: ^vg.Software_Backend, x0, x1: f32) -> (top: int, bright: u8) {
@@ -175,35 +187,35 @@ test_text_cut_follows_the_text_order :: proc(t: ^testing.T) {
 	// A dot's, a letter box's, M's and a space's advances.
 	d, l := render.measure_text(&font, ".", 16), render.measure_text(&font, "א", 16)
 	m, sp := render.measure_text(&font, "M", 16), render.measure_text(&font, " ", 16)
-	frame(&s, &c, "....")
-	dots, _ := ink(&sw, 10, 10 + d)
-	frame(&s, &c, "MMMM")
-	letters, _ := ink(&sw, 10, 10 + m)
+	frame(&s, &tt.c, "....")
+	dots, _ := ink(&tt.sw, 10, 10 + d)
+	frame(&s, &tt.c, "MMMM")
+	letters, _ := ink(&tt.sw, 10, 10 + m)
 	baseline := (dots + letters) / 2 // above it a box, below it only dots
 	testing.expect(t, letters < dots, "letters reach above the dots")
 
 	// Right to left: the dots on the left, the faintest first, the start of
 	// the text after them and nothing past the box.
-	frame(&s, &c, "אבגדהוזחטיכלמנסעפצקר")
-	top, first := ink(&sw, 10, 10 + d)
-	_, third := ink(&sw, 10 + 2 * d, 10 + 3 * d)
+	frame(&s, &tt.c, "אבגדהוזחטיכלמנסעפצקר")
+	top, first := ink(&tt.sw, 10, 10 + d)
+	_, third := ink(&tt.sw, 10 + 2 * d, 10 + 3 * d)
 	testing.expect(t, top > baseline, "the trailer at the left")
 	testing.expect(t, first < third, "the dot farthest from the text faintest")
-	top, _ = ink(&sw, 10 + 3 * d + 1, 10 + 3 * d + l - 1)
+	top, _ = ink(&tt.sw, 10 + 3 * d + 1, 10 + 3 * d + l - 1)
 	testing.expect(t, top < baseline, "the kept letters after the trailer")
-	top, _ = ink(&sw, 71, 100)
+	top, _ = ink(&tt.sw, 71, 100)
 	testing.expect_value(t, top, 100)
 
 	// Mixed: "M " then Hebrew, cut inside the Hebrew word. Kept in place the
 	// Hebrew left would lie at the word's far end, past the box; laid out
 	// again it follows the space, and the dots follow it.
-	frame(&s, &c, "M אבגדהוזחטיכלמנסע")
+	frame(&s, &tt.c, "M אבגדהוזחטיכלמנסע")
 	kept := f32(int((60 - m - sp - 3 * d) / l)) // the Hebrew letters kept
-	top, _ = ink(&sw, 10 + m + sp + 1, 10 + m + sp + l - 1)
+	top, _ = ink(&tt.sw, 10 + m + sp + 1, 10 + m + sp + l - 1)
 	testing.expect(t, top < baseline, "the kept Hebrew after the space")
-	top, _ = ink(&sw, 10 + m + sp + kept * l + 1, 10 + m + sp + kept * l + d)
+	top, _ = ink(&tt.sw, 10 + m + sp + kept * l + 1, 10 + m + sp + kept * l + d)
 	testing.expect(t, top > baseline, "the trailer after the kept text")
-	top, _ = ink(&sw, 71, 100)
+	top, _ = ink(&tt.sw, 71, 100)
 	testing.expect_value(t, top, 100)
 }
 
@@ -214,11 +226,8 @@ test_text_cut_follows_the_text_order :: proc(t: ^testing.T) {
 @(test)
 test_focus_overlay_and_border :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100}
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {0, 0, 0, 255}
 	s.theme.focus_overlay, s.theme.focus_border = {0x22, 0x92, 0xeb, 0x14}, {0x23, 0x92, 0xeb, 0xff} // RAD's: the mechanism, whatever the palette
 	frame :: proc(s: ^State, c: ^vg.Canvas, flags: Box_Flags) {
@@ -227,16 +236,16 @@ test_focus_overlay_and_border :: proc(t: ^testing.T) {
 		test_box(s, {.Clickable} + flags, "###focused", {10, 10, 40, 40}, {0, 0, 0, 0})
 		pop_focus(s)
 		build_end(s)
-		vg.flush(c)
+		test_flush(c)
 	}
-	frame(&s, &c, {})
+	frame(&s, &tt.c, {})
 	// (placed, it floats: its border a pixel outside it)
-	inside, edge := pixel_at(&sw, 30, 30), pixel_at(&sw, 9, 30)
+	inside, edge := pixel_at(&tt.sw, 30, 30), pixel_at(&tt.sw, 9, 30)
 	testing.expect(t, inside.b > 0 && inside.b < 40, "the overlay over it")
 	testing.expect(t, edge.b > 200, "the border around it")
-	frame(&s, &c, {.Disable_Focus_Overlay, .Disable_Focus_Border})
-	testing.expect_value(t, pixel_at(&sw, 30, 30), [3]u8{0, 0, 0})
-	testing.expect_value(t, pixel_at(&sw, 9, 30), [3]u8{0, 0, 0})
+	frame(&s, &tt.c, {.Disable_Focus_Overlay, .Disable_Focus_Border})
+	testing.expect_value(t, pixel_at(&tt.sw, 30, 30), [3]u8{0, 0, 0})
+	testing.expect_value(t, pixel_at(&tt.sw, 9, 30), [3]u8{0, 0, 0})
 
 	// A list whose focus is On: its bar's parts are not focused.
 	scroll: animation.Scroll
@@ -357,9 +366,8 @@ test_scroll_list_bar_steps_drags_and_fades :: proc(t: ^testing.T) {
 @(test)
 test_hovered_row_keeps_background_alpha :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100, frame_dt = 1}
-	sw: vg.Software_Backend; vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas; vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {200, 100, 50, 255}
 	s.theme.hover = {255, 255, 255, 255} // RAD's hover: the mechanism, whatever the palette
 
@@ -374,20 +382,20 @@ test_hovered_row_keeps_background_alpha :: proc(t: ^testing.T) {
 		pop_parent(s)
 		pop_parent(s)
 		build_end(s)
-		vg.flush(c)
+		test_flush(c)
 		return sig.box
 	}
 
-	draw(&s, &c, {0, 0})
-	unhovered_row := pixel_at(&sw, 50, 25)
-	below_row := pixel_at(&sw, 50, 45)
+	draw(&s, &tt.c, {0, 0})
+	unhovered_row := pixel_at(&tt.sw, 50, 25)
+	below_row := pixel_at(&tt.sw, 50, 45)
 	testing.expect_value(t, unhovered_row, below_row)
 
-	row_box := draw(&s, &c, {50, 25})
-	row_box = draw(&s, &c, {50, 25})
+	row_box := draw(&s, &tt.c, {50, 25})
+	row_box = draw(&s, &tt.c, {50, 25})
 	testing.expect(t, row_box.hot_t > 0.99 && row_box.bg_color == {0, 0, 0, 0})
-	hovered_row := pixel_at(&sw, 50, 25)
-	below_hovered := pixel_at(&sw, 50, 45)
+	hovered_row := pixel_at(&tt.sw, 50, 25)
+	below_hovered := pixel_at(&tt.sw, 50, 45)
 	// Clear row casts no drop shadow below itself, and brightens only by the 0.015 hover overlay.
 	testing.expect_value(t, below_hovered, below_row)
 	for ch in 0 ..< 3 {
@@ -399,9 +407,8 @@ test_hovered_row_keeps_background_alpha :: proc(t: ^testing.T) {
 @(test)
 test_toggle_hover_and_shortcut_chip_isolation :: proc(t: ^testing.T) {
 	p := platform.Platform{width = 100, height = 100, frame_dt = 1}
-	sw: vg.Software_Backend; vg.software_backend_init(&sw); defer vg.software_backend_destroy(&sw)
-	c: vg.Canvas; vg.canvas_init(&c, vg.software_backend(&sw)); defer vg.canvas_destroy(&c)
-	s: State; init(&s, &c, &p, nil); defer destroy(&s)
+	tt: Test_Target; test_target_init(&tt); defer test_target_destroy(&tt)
+	s: State; init(&s, &tt.c, &p, nil); defer destroy(&s)
 	s.theme.background = {200, 100, 50, 255}
 	s.theme.hover = {255, 255, 255, 255} // RAD's hover: the mechanism, whatever the palette
 	toggled := false
@@ -420,21 +427,21 @@ test_toggle_hover_and_shortcut_chip_isolation :: proc(t: ^testing.T) {
 		pop_parent(s)
 		pop_parent(s)
 		build_end(s)
-		vg.flush(c)
+		test_flush(c)
 		return
 	}
 
-	draw(&s, &c, &toggled, {0, 0})
-	unhovered_toggle := pixel_at(&sw, 65, 29)
-	below_toggle := pixel_at(&sw, 25, 42)
-	unhovered_chip := pixel_at(&sw, 72, 65)
+	draw(&s, &tt.c, &toggled, {0, 0})
+	unhovered_toggle := pixel_at(&tt.sw, 65, 29)
+	below_toggle := pixel_at(&tt.sw, 25, 42)
+	unhovered_chip := pixel_at(&tt.sw, 72, 65)
 
 	// Hovering the toggle brightens its container by RAD's 0.015 overlay and casts no shadow.
-	toggle_box, _ := draw(&s, &c, &toggled, {25, 29})
-	toggle_box, _ = draw(&s, &c, &toggled, {25, 29})
+	toggle_box, _ := draw(&s, &tt.c, &toggled, {25, 29})
+	toggle_box, _ = draw(&s, &tt.c, &toggled, {25, 29})
 	testing.expect(t, toggle_box.hot_t > 0.99 && toggle_box.bg_color == {0, 0, 0, 0})
-	hovered_toggle := pixel_at(&sw, 65, 29)
-	below_hovered_toggle := pixel_at(&sw, 25, 42)
+	hovered_toggle := pixel_at(&tt.sw, 65, 29)
+	below_hovered_toggle := pixel_at(&tt.sw, 25, 42)
 	testing.expect_value(t, below_hovered_toggle, below_toggle)
 	for ch in 0 ..< 3 {
 		diff := int(hovered_toggle[ch]) - int(unhovered_toggle[ch])
@@ -442,8 +449,8 @@ test_toggle_hover_and_shortcut_chip_isolation :: proc(t: ^testing.T) {
 	}
 
 	// Hovering a command row does not light up its non-clickable shortcut chip.
-	_, chip_box := draw(&s, &c, &toggled, {25, 65})
-	_, chip_box = draw(&s, &c, &toggled, {25, 65})
+	_, chip_box := draw(&s, &tt.c, &toggled, {25, 65})
+	_, chip_box = draw(&s, &tt.c, &toggled, {25, 65})
 	testing.expect_value(t, chip_box.hot_t, f32(0))
-	testing.expect_value(t, pixel_at(&sw, 72, 65), unhovered_chip)
+	testing.expect_value(t, pixel_at(&tt.sw, 72, 65), unhovered_chip)
 }

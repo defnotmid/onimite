@@ -432,8 +432,8 @@ video_clip_image_recorded :: proc(r: ^Renderer, clip: int, stream: int, seconds:
 		vi.image[slot], vi.width[slot], vi.height[slot] = id, info.width, info.height
 	}
 	vi.used_frame[slot] = frame_no
-	// GPU players get the planes, which the recorded program converts;
-	// software ones convert the frame themselves.
+	// On the GPU the player gets the planes, which the recorded program
+	// converts; on the CPU it converts the frame itself.
 	planes: [4]vg.Image_Id
 	if video_on_gpu(r) {
 		if !video_slot_planes(r, slot, info) || !video_yuv_run(r, slot, info) {
