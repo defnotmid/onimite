@@ -1,6 +1,10 @@
 name: Release
 
 # Cut a release by pushing a tag: git tag v0.1.0 && git push origin v0.1.0
+# Before tagging, run it by hand on the commit to tag (gh workflow run
+# release.yml --ref main): the three builds run as they will for the tag,
+# and nothing is signed or published (ci.sh builds differently, so its
+# passing says nothing about these steps).
 # Assets (TAG is the tag, e.g. v0.1.0):
 #   onimite-TAG-linux-x86_64.tar.gz
 #   onimite-TAG-macos-arm64.tar.gz     signed (Developer ID) and notarized
@@ -18,6 +22,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -130,7 +135,7 @@ jobs:
           stage="$RUNNER_TEMP/$NAME"
           mkdir -p "$stage"
           # x86-64-v3 (AVX2: Haswell and later), as ci.sh builds it.
-          odin build . -collection:deps=.. -o:speed -microarch:x86-64-v3 -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -out:"$stage/onimite" -extra-linker-flags:"$ONIMITE_LDFLAGS"
+          odin build . -collection:deps=.. -o:speed -microarch:x86-64-v3 -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -out:"$stage/onimite" ${ONIMITE_LDFLAGS:+"-extra-linker-flags:$ONIMITE_LDFLAGS"}
           # No native H.264 / H.265 ships (read before strip drops the symbols).
           bash .github/ci.sh no-patents "$stage/onimite"
           strip "$stage/onimite"
@@ -146,7 +151,7 @@ jobs:
           # oplat's floor (Metal's residency sets, CADisplayLink). -no-rpath
           # drops Odin's default @loader_path: nothing ships beside the binary.
           odin build . -collection:deps=.. -o:speed -define:ONIMITE_VERSION="$GITHUB_REF_NAME" -minimum-os-version:15.0 -no-rpath -out:"$stage/onimite" \
-            -extra-linker-flags:"$ONIMITE_LDFLAGS"
+            ${ONIMITE_LDFLAGS:+"-extra-linker-flags:$ONIMITE_LDFLAGS"}
           # No native H.264 / H.265 ships (read before strip drops the symbols).
           bash .github/ci.sh no-patents "$stage/onimite"
           strip "$stage/onimite"
@@ -214,6 +219,8 @@ jobs:
   sign-macos:
     name: sign and notarize (macos-arm64)
     needs: build
+    # A run by hand only builds.
+    if: github.ref_type == 'tag'
     runs-on: macos-latest
     # The Apple secrets exist only in this environment.
     environment: release
@@ -375,6 +382,7 @@ jobs:
   publish:
     name: publish
     needs: [build, sign-macos]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
