@@ -64,7 +64,7 @@ convex_pieces :: proc(points: [][2]f32, tris: [][3]u32, max_verts: int, pieces: 
 			}
 		}
 	}
-	slice.sort_by(edges[:], proc(x, y: Edge) -> bool {return x.len2 > y.len2})
+	slice.sort_by(edges[:], proc(x, y: Edge) -> bool {return x.len2 > y.len2 || (x.len2 == y.len2 && (x.u < y.u || (x.u == y.u && x.v < y.v)))})
 
 	find :: proc(parent: []int, i: int) -> int {
 		i := i

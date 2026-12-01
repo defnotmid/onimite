@@ -145,7 +145,7 @@ field_at :: proc(base: rawptr, id: typeid, path: Field_Path) -> Field {
 	f := Field{ptr = base, id = id}
 	for i in 0 ..< int(path.depth) {
 		if reflect.is_union(type_info_of(f.id)) do f.id = active(f.ptr, f.id)
-		s := runtime.type_info_base(type_info_of(f.id)).variant.(runtime.Type_Info_Struct)
+		s := runtime.type_info_base(type_info_of(f.id)).variant.(^runtime.Type_Info_Struct)
 		k := int(path.at[i])
 		f.ptr = rawptr(uintptr(f.ptr) + s.offsets[k])
 		f.id, f.name = s.types[k].id, s.names[k]
@@ -159,7 +159,7 @@ field_at :: proc(base: rawptr, id: typeid, path: Field_Path) -> Field {
 // own in their place, `m:"-"` fields left out.
 field_members :: proc(f: Field, out: ^[dynamic]Field) {
 	id := reflect.is_union(type_info_of(f.id)) ? active(f.ptr, f.id) : f.id
-	s, is_struct := runtime.type_info_base(type_info_of(id)).variant.(runtime.Type_Info_Struct)
+	s, is_struct := runtime.type_info_base(type_info_of(id)).variant.(^runtime.Type_Info_Struct)
 	if !is_struct do return
 	for k in 0 ..< int(s.field_count) {
 		m := reflect.struct_tag_get(reflect.Struct_Tag(s.tags[k]), "m")
@@ -223,14 +223,14 @@ field_missing :: proc(r: ^Reader, base: Value, name: string) -> string {
 	f := field_at(row, id, base.field)
 	u := f.id
 	if !reflect.is_union(type_info_of(u)) {
-		s, is_struct := runtime.type_info_base(type_info_of(u)).variant.(runtime.Type_Info_Struct)
+		s, is_struct := runtime.type_info_base(type_info_of(u)).variant.(^runtime.Type_Info_Struct)
 		if !is_struct do return missing
 		for k in 0 ..< int(s.field_count) {if reflect.is_union(s.types[k]) && reflect.struct_tag_get(reflect.Struct_Tag(s.tags[k]), "m") == "+" do u = s.types[k].id}
 	}
 	if !reflect.is_union(type_info_of(u)) do return missing
 	names := make([dynamic]string, context.temp_allocator)
-	for variant in runtime.type_info_base(type_info_of(u)).variant.(runtime.Type_Info_Union).variants {
-		if s, ok := runtime.type_info_base(variant).variant.(runtime.Type_Info_Struct); ok {
+	for variant in runtime.type_info_base(type_info_of(u)).variant.(^runtime.Type_Info_Union).variants {
+		if s, ok := runtime.type_info_base(variant).variant.(^runtime.Type_Info_Struct); ok {
 			for k in 0 ..< int(s.field_count) {
 				if s.names[k] == name || reflect.struct_tag_get(reflect.Struct_Tag(s.tags[k]), "m") == name do append(&names, variant_name(u, variant.id))
 			}
@@ -254,7 +254,7 @@ variant_name :: proc(u, variant: typeid) -> string {
 }
 
 variant_names :: proc(u: typeid) -> []string {
-	variants := runtime.type_info_base(type_info_of(u)).variant.(runtime.Type_Info_Union).variants
+	variants := runtime.type_info_base(type_info_of(u)).variant.(^runtime.Type_Info_Union).variants
 	out := make([]string, len(variants), context.temp_allocator)
 	for v, i in variants do out[i] = variant_name(u, v.id)
 	return out
@@ -272,7 +272,7 @@ enum_names :: proc(id: typeid) -> []string {
 // A number field's value, whatever its integer or float type.
 number_at :: proc(ptr: rawptr, id: typeid) -> f64 {
 	#partial switch t in runtime.type_info_base(type_info_of(id)).variant {
-	case runtime.Type_Info_Integer:
+	case ^runtime.Type_Info_Integer:
 		if t.signed {x, _ := reflect.as_i64(any{ptr, id}); return f64(x)}
 		x, _ := reflect.as_u64(any{ptr, id})
 		return f64(x)
@@ -288,11 +288,11 @@ field_kind :: proc(id: typeid) -> Kind {
 		return .Text
 	}
 	#partial switch t in runtime.type_info_base(type_info_of(id)).variant {
-	case runtime.Type_Info_Integer, runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Integer, ^runtime.Type_Info_Float:
 		return .Number
-	case runtime.Type_Info_Boolean:
+	case ^runtime.Type_Info_Boolean:
 		return .Boolean
-	case runtime.Type_Info_Enum, runtime.Type_Info_String:
+	case ^runtime.Type_Info_Enum, ^runtime.Type_Info_String:
 		return .Text
 	}
 	// A struct is a row of its own when a kind reads it.
@@ -318,14 +318,14 @@ field_value :: proc(r: ^Reader, owner: Ref, f: Field) -> Value {
 		return v
 	}
 	#partial switch t in runtime.type_info_base(type_info_of(f.id)).variant {
-	case runtime.Type_Info_Integer, runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Integer, ^runtime.Type_Info_Float:
 		v.number = number_at(f.ptr, f.id)
 		v.type = runtime.typeid_base(f.id)
-	case runtime.Type_Info_Boolean:
+	case ^runtime.Type_Info_Boolean:
 		v.boolean = (^bool)(f.ptr)^
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		v.text = (^string)(f.ptr)^
-	case runtime.Type_Info_Enum:
+	case ^runtime.Type_Info_Enum:
 		v.domain = true
 		x, _ := reflect.as_i64(any{f.ptr, f.id})
 		for value, i in t.values {if i64(value) == x do v.text = enum_names(f.id)[i]}

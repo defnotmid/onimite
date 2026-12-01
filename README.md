@@ -596,7 +596,7 @@ odin build . -collection:deps=.. -o:speed -out:build/onimite
 ```
 
 `deps` is the parent directory holding `ovg`, `oglyph`, `ocurves`, `oksl`, `oplat`, `oicut`, `ottis`, `o3d` and `odawg`. It
-needs Odin dev-2026-11a or later (CI's pin is in `.github/actions/setup-toolchain`). Use
+needs Odin dev-2026-12 or later (CI's pin is in `.github/actions/setup-toolchain`). Use
 `-o:speed`: unoptimized builds are many times slower. On Linux the binary
 links libcurl (ottis downloads its models and odawg its sample sets with it: `pacman -S curl`,
 `apt install libcurl4-openssl-dev`); the Vulkan loader, Wayland and the

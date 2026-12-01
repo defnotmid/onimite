@@ -1,9 +1,9 @@
 package onimite_app
 
-import "core:bytes"
-import "core:compress/deflate"
+import "core:archive"
+import _ "core:archive/tar"
+import _ "core:archive/zip"
 import "core:crypto/sha2"
-import "core:encoding/endian"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:os"
@@ -336,19 +336,55 @@ remove_path :: proc(path: string) {
 
 // ---- release archives -------------------------------------------------------------
 
-// Unpacks release archive `name` (a .tar.gz or a .zip) from `data` into
-// `dir`, without its top directory (onimite-vX.Y.Z-<platform>/); "" or
+// Unpacks release archive `data` (a .tar.gz or a .zip: core:archive tells
+// them apart by their content) into `dir`, without its top directory
+// (onimite-vX.Y.Z-<platform>/); "" or what went wrong. `name` names it in
 // what went wrong.
 update_unpack :: proc(name: string, data: []u8, dir: string) -> string {
-	if strings.has_suffix(name, ".zip") {
-		return zip_unpack(data, dir)
+	a, err := archive.open(data)
+	if err != nil {
+		return fmt.tprintf("%s is not a release archive (%v)", name, err)
 	}
-	tar: [dynamic]u8
-	defer delete(tar)
-	if err := deflate.inflate_gzip(&tar, data); err != nil {
-		return fmt.tprintf("not a gzip file (%v)", err)
+	defer archive.close(&a)
+	it := archive.iterator_create(&a)
+	defer archive.iterator_destroy(&it)
+	file: [dynamic]u8
+	defer delete(file)
+	for fi in archive.iterate(&it) {
+		rel, ok := archive_entry(fi.path)
+		if !ok {
+			return fmt.tprintf("%q is outside the release", fi.path)
+		}
+		if rel == "" {
+			continue
+		}
+		#partial switch fi.type {
+		case .Directory:
+			path := filepath.join({dir, rel}, context.temp_allocator) or_else ""
+			if err := os.make_directory_all(path); err != nil && err != .Exist {
+				return fmt.tprintf("can not create %s (%v)", path, err)
+			}
+		case .Regular:
+			clear(&file)
+			if err := archive.extract_current(&it, &file); err != nil {
+				return fmt.tprintf("can not unpack %s (%v)", fi.path, err)
+			}
+			// A tar keeps its mode (the executable bit); a zip made on Windows has none.
+			perm := transmute(os.Permissions)(fi.unix_mode & 0o777)
+			if fi.unix_mode & 0o777 == 0 {
+				perm = os.Permissions_Read_All + {.Write_User}
+			}
+			if problem := archive_write(dir, rel, file[:], perm); problem != "" {
+				return problem
+			}
+		case:
+			return fmt.tprintf("%s is not a file or a directory", fi.path)
+		}
 	}
-	return tar_unpack(tar[:], dir)
+	if path, err := archive.iterator_error(&it); err != nil {
+		return fmt.tprintf("a damaged entry at %s (%v)", path, err)
+	}
+	return ""
 }
 
 // The path inside the release of archive entry `name`: without the top
@@ -378,167 +414,6 @@ archive_write :: proc(dir, rel: string, data: []u8, perm: os.Permissions) -> str
 	}
 	if err := os.write_entire_file(path, data, perm); err != nil {
 		return fmt.tprintf("can not write %s (%v)", path, err)
-	}
-	return ""
-}
-
-// A ustar / GNU / pax tar: files and directories (a release has nothing
-// else); a GNU long name or a pax `path` names the entry after it.
-@(private = "file")
-tar_unpack :: proc(data: []u8, dir: string) -> string {
-	next_name := ""
-	for off := 0; off + 512 <= len(data); {
-		h := data[off:off + 512]
-		if h[0] == 0 {
-			break // the zero blocks at the end
-		}
-		name := tar_string(h[0:100])
-		if prefix := tar_string(h[345:500]); prefix != "" {
-			name = fmt.tprintf("%s/%s", prefix, name)
-		}
-		if next_name != "" {
-			name, next_name = next_name, ""
-		}
-		mode, mode_ok := tar_octal(h[100:108])
-		size, size_ok := tar_octal(h[124:136])
-		if !mode_ok || !size_ok || off + 512 + size > len(data) {
-			return fmt.tprintf("a damaged entry at byte %d", off)
-		}
-		body := data[off + 512:][:size]
-		off += 512 + (size + 511) / 512 * 512
-		type := h[156]
-		switch type {
-		case 'L':
-			next_name = tar_string(body)
-			continue
-		case 'x':
-			next_name = pax_path(body)
-			continue
-		case 'g':
-			continue
-		}
-		rel, ok := archive_entry(name)
-		if !ok {
-			return fmt.tprintf("%q is outside the release", name)
-		}
-		switch type {
-		case '5':
-			if rel != "" {
-				path := filepath.join({dir, rel}, context.temp_allocator) or_else ""
-				if err := os.make_directory_all(path); err != nil && err != .Exist {
-					return fmt.tprintf("can not create %s (%v)", path, err)
-				}
-			}
-		case '0', 0:
-			if rel != "" {
-				if problem := archive_write(dir, rel, body, transmute(os.Permissions)u32(mode & 0o777)); problem != "" {
-					return problem
-				}
-			}
-		case:
-			return fmt.tprintf("%s is not a file or a directory", name)
-		}
-	}
-	return ""
-}
-
-@(private = "file")
-tar_string :: proc(field: []u8) -> string {
-	n := bytes.index_byte(field, 0)
-	return string(field[:n if n >= 0 else len(field)])
-}
-
-@(private = "file")
-tar_octal :: proc(field: []u8) -> (int, bool) {
-	n, ok := strconv.parse_int(strings.trim(tar_string(field), " "), 8)
-	return n, ok && n >= 0
-}
-
-// The `path` record of a pax header ("" when it has none): records are
-// `<length> <key>=<value>\n`.
-@(private = "file")
-pax_path :: proc(body: []u8) -> string {
-	rest := string(body)
-	for len(rest) > 0 {
-		length_text, _, _ := strings.partition(rest, " ")
-		length, ok := strconv.parse_int(length_text, 10)
-		if !ok || length <= len(length_text) + 1 || length > len(rest) {
-			return ""
-		}
-		record := rest[len(length_text) + 1:length]
-		rest = rest[length:]
-		if key, _, value := strings.partition(strings.trim_suffix(record, "\n"), "="); key == "path" {
-			return value
-		}
-	}
-	return ""
-}
-
-// A zip of stored and deflated entries, read through its central directory.
-@(private = "file")
-zip_unpack :: proc(data: []u8, dir: string) -> string {
-	le16 :: proc(data: []u8, at: int) -> int {
-		v, _ := endian.get_u16(data[at:], .Little)
-		return int(v)
-	}
-	le32 :: proc(data: []u8, at: int) -> int {
-		v, _ := endian.get_u32(data[at:], .Little)
-		return int(v)
-	}
-	// The end record: the last 22 bytes, before a comment of up to 64 KiB.
-	end := -1
-	for i := len(data) - 22; i >= max(0, len(data) - 22 - 0xffff); i -= 1 {
-		if le32(data, i) == 0x06054b50 {
-			end = i
-			break
-		}
-	}
-	if end < 0 {
-		return "not a zip file"
-	}
-	count, off := le16(data, end + 10), le32(data, end + 16)
-	for _ in 0 ..< count {
-		if off + 46 > len(data) || le32(data, off) != 0x02014b50 {
-			return "a damaged zip directory"
-		}
-		method, packed, size := le16(data, off + 10), le32(data, off + 20), le32(data, off + 24)
-		name_len := le16(data, off + 28)
-		local := le32(data, off + 42)
-		next := off + 46 + name_len + le16(data, off + 30) + le16(data, off + 32)
-		if next > len(data) || local + 30 > len(data) || le32(data, local) != 0x04034b50 {
-			return "a damaged zip directory"
-		}
-		name := string(data[off + 46:][:name_len])
-		off = next
-		start := local + 30 + le16(data, local + 26) + le16(data, local + 28)
-		if start + packed > len(data) {
-			return fmt.tprintf("%s ends early", name)
-		}
-		rel, ok := archive_entry(name)
-		if !ok {
-			return fmt.tprintf("%q is outside the release", name)
-		}
-		if rel == "" || strings.has_suffix(name, "/") {
-			continue // directories come with their files
-		}
-		body := data[start:][:packed]
-		switch method {
-		case 0:
-			if problem := archive_write(dir, rel, body, os.Permissions_Read_All + {.Write_User}); problem != "" {
-				return problem
-			}
-		case 8:
-			file: [dynamic]u8
-			defer delete(file)
-			if err := deflate.inflate_raw(&file, body, expected_output_size = size); err != nil {
-				return fmt.tprintf("can not inflate %s (%v)", name, err)
-			}
-			if problem := archive_write(dir, rel, file[:], os.Permissions_Read_All + {.Write_User}); problem != "" {
-				return problem
-			}
-		case:
-			return fmt.tprintf("%s is packed with method %d (only stored and deflated are read)", name, method)
-		}
 	}
 	return ""
 }

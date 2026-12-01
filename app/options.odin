@@ -305,7 +305,7 @@ command_options :: proc(kind: Command_Kind) -> []Option {
 // The fields of struct `T` as options, a `using` struct's in its place.
 options_append :: proc(out: ^[dynamic]Option, T: typeid, shared: bool) {
 	for f in reflect.struct_fields_zipped(T) {
-		if f.is_using {
+		if .Using in f.flags {
 			_, is_shared := reflect.struct_tag_lookup(f.tag, "shared")
 			options_append(out, f.type.id, shared || is_shared)
 		} else {
@@ -396,7 +396,7 @@ front_rows_make :: proc(kind: Command_Kind) -> (rows: Front_Rows) {
 // the option's; what the usage error says when the value is wrong ("" when
 // it is right).
 option_set :: proc(rows: ^Front_Rows, o: Option, v: Option_Value) -> string {
-	_, integer := o.type.variant.(reflect.Type_Info_Integer)
+	_, integer := o.type.variant.(^reflect.Type_Info_Integer)
 	n := f64(int(v.num)) if integer else v.num
 	switch o.check {
 	case .None:
@@ -420,9 +420,9 @@ option_set :: proc(rows: ^Front_Rows, o: Option, v: Option_Value) -> string {
 	switch o.reg.type.id {
 	case string:
 		#partial switch _ in o.type.variant {
-		case reflect.Type_Info_Slice:
+		case ^reflect.Type_Info_Slice:
 			(^string)(reg)^ = strings.join(v.list, LIST_SEP, context.temp_allocator)
-		case reflect.Type_Info_Map:
+		case ^reflect.Type_Info_Map:
 			if strings.index_byte(v.str, '=') <= 0 {
 				return o.invalid
 			}
@@ -432,9 +432,9 @@ option_set :: proc(rows: ^Front_Rows, o: Option, v: Option_Value) -> string {
 		}
 	case int:
 		#partial switch t in o.type.variant {
-		case reflect.Type_Info_Boolean:
+		case ^reflect.Type_Info_Boolean:
 			(^int)(reg)^ = 1 if v.on else 0
-		case reflect.Type_Info_Enum:
+		case ^reflect.Type_Info_Enum:
 			for name, i in option_choices(o) {
 				if name == v.str {
 					(^int)(reg)^ = int(t.values[i])
@@ -578,7 +578,7 @@ cli_parse :: proc(args: []string) -> (rows: Front_Rows, help: bool) {
 		}
 		v: Option_Value
 		#partial switch _ in o.type.variant {
-		case reflect.Type_Info_Boolean:
+		case ^reflect.Type_Info_Boolean:
 			v.on = true
 		case:
 			if i + 1 >= len(rest) {
@@ -587,7 +587,7 @@ cli_parse :: proc(args: []string) -> (rows: Front_Rows, help: bool) {
 			i += 1
 			v.str = rest[i]
 			#partial switch _ in o.type.variant {
-			case reflect.Type_Info_Integer, reflect.Type_Info_Float:
+			case ^reflect.Type_Info_Integer, ^reflect.Type_Info_Float:
 				ok: bool
 				v.num, ok = strconv.parse_f64(v.str)
 				if !ok {
@@ -604,7 +604,7 @@ cli_parse :: proc(args: []string) -> (rows: Front_Rows, help: bool) {
 	}
 	if o, ok := option_positional(command); ok {
 		option_set(&rows, o, {str = strings.join(positional[:], ",", context.temp_allocator), list = positional[:]})
-		_, list := o.type.variant.(reflect.Type_Info_Slice)
+		_, list := o.type.variant.(^reflect.Type_Info_Slice)
 		if option_required(command, o) && (len(positional) == 0 if list else cmd.spec == "") {
 			usage_error("%s needs %s", command_cli_name(command), COMMAND_KINDS[command].missing)
 		}
@@ -717,7 +717,7 @@ names_have :: proc(names, name: string) -> bool {
 
 // The values an enum option takes: its enum's names in lower case.
 option_choices :: proc(o: Option) -> []string {
-	names := o.type.variant.(reflect.Type_Info_Enum).names
+	names := o.type.variant.(^reflect.Type_Info_Enum).names
 	choices := make([]string, len(names), context.temp_allocator)
 	for name, i in names {
 		choices[i] = strings.to_lower(name, context.temp_allocator)
@@ -814,7 +814,7 @@ usage :: proc() -> string {
 @(private = "file")
 option_head :: proc(o: Option) -> string {
 	name, _, _ := strings.partition(o.cli, "|")
-	if _, is_enum := o.type.variant.(reflect.Type_Info_Enum); is_enum {
+	if _, is_enum := o.type.variant.(^reflect.Type_Info_Enum); is_enum {
 		return fmt.tprintf("%s %s", name, option_values(o, "|", "|"))
 	}
 	if o.arg != "" {

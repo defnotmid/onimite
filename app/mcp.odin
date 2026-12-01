@@ -230,15 +230,15 @@ mcp_tools_list :: proc() -> string {
 			mcp_schema_type(&b, o.type)
 			fmt.sbprintf(&b, `,"description":%s`, mcp_quote(option_about(o, true)))
 			#partial switch t in o.type.variant {
-			case reflect.Type_Info_Slice:
+			case ^reflect.Type_Info_Slice:
 				strings.write_string(&b, `,"items":{`)
 				mcp_schema_type(&b, t.elem)
 				strings.write_byte(&b, '}')
-			case reflect.Type_Info_Map:
+			case ^reflect.Type_Info_Map:
 				strings.write_string(&b, `,"additionalProperties":{`)
 				mcp_schema_type(&b, t.value)
 				strings.write_byte(&b, '}')
-			case reflect.Type_Info_Enum:
+			case ^reflect.Type_Info_Enum:
 				strings.write_string(&b, `,"enum":[`)
 				for name, k in option_choices(o) {
 					if k > 0 {
@@ -272,7 +272,7 @@ mcp_tools_list :: proc() -> string {
 // for a union.
 @(private = "file")
 mcp_schema_type :: proc(b: ^strings.Builder, t: ^reflect.Type_Info) {
-	if u, is_union := reflect.type_info_base(t).variant.(reflect.Type_Info_Union); is_union {
+	if u, is_union := reflect.type_info_base(t).variant.(^reflect.Type_Info_Union); is_union {
 		strings.write_string(b, `"type":[`)
 		for v, i in u.variants {
 			if i > 0 {
@@ -290,17 +290,17 @@ mcp_schema_type :: proc(b: ^strings.Builder, t: ^reflect.Type_Info) {
 @(private = "file")
 mcp_type :: proc(t: ^reflect.Type_Info) -> string {
 	#partial switch _ in reflect.type_info_base(t).variant {
-	case reflect.Type_Info_String, reflect.Type_Info_Enum:
+	case ^reflect.Type_Info_String, ^reflect.Type_Info_Enum:
 		return "string"
-	case reflect.Type_Info_Integer:
+	case ^reflect.Type_Info_Integer:
 		return "integer"
-	case reflect.Type_Info_Float:
+	case ^reflect.Type_Info_Float:
 		return "number"
-	case reflect.Type_Info_Boolean:
+	case ^reflect.Type_Info_Boolean:
 		return "boolean"
-	case reflect.Type_Info_Map:
+	case ^reflect.Type_Info_Map:
 		return "object"
-	case reflect.Type_Info_Slice:
+	case ^reflect.Type_Info_Slice:
 		return "array"
 	}
 	unreachable()
@@ -553,19 +553,19 @@ mcp_preview :: proc(kind: Command_Kind, options: []Option, args: json.Object, pa
 		// A positional argument has no spelling.
 		spelling, _, _ := strings.partition(o.cli, "|")
 		#partial switch _ in o.type.variant {
-		case reflect.Type_Info_Boolean:
+		case ^reflect.Type_Info_Boolean:
 			if bool(v.(json.Boolean)) {
 				append(&command, spelling)
 			}
-		case reflect.Type_Info_Integer:
+		case ^reflect.Type_Info_Integer:
 			append(&command, spelling, fmt.tprint(int(mcp_number(v))))
-		case reflect.Type_Info_Float:
+		case ^reflect.Type_Info_Float:
 			append(&command, spelling, fmt.tprint(mcp_number(v)))
-		case reflect.Type_Info_Map:
+		case ^reflect.Type_Info_Map:
 			for k, x in v.(json.Object) {
 				append(&command, spelling, fmt.tprintf("%s=%v", k, x))
 			}
-		case reflect.Type_Info_Slice:
+		case ^reflect.Type_Info_Slice:
 			for x in v.(json.Array) {
 				append(&command, string(x.(json.String)))
 			}

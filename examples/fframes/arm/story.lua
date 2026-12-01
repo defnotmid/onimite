@@ -1,6 +1,6 @@
 -- The performance (fframes' story.rs): keys with anticipation, overshoot and idle motion,
--- the letters' timelines, the throw of the "a" (physics3d{}), the sounds and the console
--- lines. Built once when the script loads.
+-- the letters' timelines, the throw of the "a" and, from its return, the arm among the
+-- letters (physics3d{}), the sounds and the console lines. Built once when the script loads.
 
 local A = require("arm")
 local S = {}
@@ -157,6 +157,8 @@ function S.new(letters, word_z, rack_z)
     sound(tnow, "place"); say(tnow, line)
     l.placed = tnow
     grip(0.1 * pace, OPEN)
+    -- let go of, the fingers clear of it: a body from here on (st.rest)
+    l.rest_from = tnow
     pose(0.22 * pace, lift(place, 0.35), TOOL_DOWN, OPEN, OUT, 0.2)
   end
   pick_place(0, 1.05, false, "PLACE  f ............. OK")
@@ -275,6 +277,8 @@ function S.new(letters, word_z, rack_z)
   grip(0.12, OPEN)
   local _, _, back = mat4_extract_basis(slot_tip)
   pose(0.35, add(add(slot_at, sc(back, -0.2)), { 0, 0.05, 0 }), slot_tip, OPEN, OUT, 0)
+  -- the fingers straddled its stem inside its depth: it is a body once they are out
+  la.rest_from = tnow
   -- two pats on the letter
   local top = apply(la.slot, la.top)
   pose(0.45, lift(top, 0.16), TOOL_DOWN, 0.03, SMOOTH, 0)
@@ -305,6 +309,51 @@ function S.new(letters, word_z, rack_z)
   blink(tnow + 0.2)
   hold(1.7, 0.6)
   beats["end"] = tnow
+
+  -- From when the "a" is back in its slot and the hand out of it, the rest of the film is
+  -- physics3d{}: the forearm, the wrist, the hand and its two fingers are kinematic bodies on
+  -- the keys, and each letter in its slot is a box resting there, asleep until something
+  -- touches it, so a letter the arm touches moves as it would.
+  local t0 = la.rest_from
+  local at_t, joints, gap
+  local function arm_at(t)
+    if t ~= at_t then
+      local q, g = S.sample(t0 + t)
+      at_t, joints, gap = t, A.joints_world(q), clamp(g, 0, OPEN)
+    end
+    return joints
+  end
+  -- a kinematic body on joint i, its boxes { size, position } in that joint's frame, which a
+  -- finger moves along X by `side` times the gap
+  local function link(name, i, boxes, side)
+    local shapes = {}
+    for k, b in ipairs(boxes) do shapes[k] = { box = b[1], position = b[2] } end
+    return { name = name, kinematic = true, shapes = shapes, move = function(t)
+      local m = arm_at(t)[i]
+      if side then m = compose(m, at({ side * gap, 0, 0 })) end
+      local p, e = mat4_decompose(m)
+      return p, e
+    end }
+  end
+  local EYE = A.EYE
+  local bodies = { { static = true, box = { 30, 0.2, 30 }, position = { 0, -0.1, 0 } },
+    link("forearm", 4, { { { 0.2, 0.2, 0.44 }, { 0, 0, 0.16 } } }),
+    link("wrist", 5, { { { 0.23, 0.13, 0.13 }, { 0, 0, 0 } }, { { 0.12, 0.12, 0.13 }, { 0, 0, 0.08 } } }),
+    link("hand", 6, { { { 0.136, 0.136, 0.056 }, { 0, 0, 0.028 } }, { { 0.26, 0.085, 0.09 }, { 0, 0, 0.11 } },
+      { { 0.11, 0.06, 0.09 }, { EYE[1], EYE[2], EYE[3] - 0.04 } } }) }
+  for k, x in ipairs { -1, 1 } do
+    bodies[#bodies + 1] = link("finger" .. k, 6, { { { 0.03, 0.06, 0.07 }, { x * 0.015, 0, 0.155 } },
+      { { 0.024, 0.055, 0.12 }, { x * 0.012, 0, 0.215 } }, { { 0.008, 0.05, 0.06 }, { -x * 0.003, 0, 0.245 } } }, x)
+  end
+  for i, l in ipairs(letters) do
+    l.body = "letter" .. i
+    bodies[#bodies + 1] = { name = l.body, box = l.size, position = apply(l.slot, l.center), asleep = true,
+      start = math.max(l.rest_from - t0, 0), friction = 0.6 }
+  end
+  st.rest_t0 = t0
+  st.rest = shared("arm-rest", function()
+    return physics3d { duration = beats["end"] + 0.7 - t0, rate = 480, bodies = bodies }
+  end)
   return st
 end
 
@@ -316,6 +365,10 @@ function S.phase(l, t)
 end
 function S.world(st, l, t)
   local p = S.phase(l, t)
+  if p.placed and st.rest and t >= math.max(l.rest_from, st.rest_t0) then
+    local pos, e = physics3d_at(st.rest, l.body, t - st.rest_t0)
+    return compose(mat4_compose(pos, e), at(sc(l.center, -1)))
+  end
   if p.still then return p.still end
   if p.carried then return compose(A.tip(S.sample(t)), p.carried) end
   return st.thrown(t)

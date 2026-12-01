@@ -1,5 +1,6 @@
 package ui
 
+import "core:mem/virtual"
 import "../animation"
 
 import platform "../platform"
@@ -245,7 +246,7 @@ test_boxes_come_from_rads_arenas :: proc(t: ^testing.T) {
 		build_begin(&s)
 		for _ in 0 ..< 64 do box(&s, {}, "")
 		build_end(&s)
-		if frame >= 2 do used[frame % 2][frame / 4] = s.build_arenas[s.build_index % 2].total_used
+		if frame >= 2 do used[frame % 2][frame / 4] = virtual.arena_total_used(&s.build_arenas[s.build_index % 2])
 	}
 	testing.expect(t, used[0][0] > 0 && used[0][0] == used[0][1] && used[1][0] == used[1][1], fmt.tprint("the build arenas stop growing:", used))
 }

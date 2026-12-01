@@ -43,54 +43,54 @@ jobs:
         with:
           repository: defnotmid/ovg
           path: ovg
-          ref: v0.1.32
+          ref: v0.1.33
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ocurves
-          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.4: FORMAT 2 grids, which o3d v0.1.13 and ovg v0.1.32 read, one ocurves for both; a hairline through pixel centres covers them in full).
-          ref: v0.1.4
+          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.5: Odin dev-2026-12, a cell's steps sorted with slice.sort_by; FORMAT 2 grids, which o3d v0.1.14 and ovg v0.1.33 read, one ocurves for both; a hairline through pixel centres covers them in full).
+          ref: v0.1.5
           path: ocurves
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oglyph
-          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.1.5, ovg's pin).
-          ref: v0.1.5
+          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.1.6, ovg's pin: Odin dev-2026-12, #no_alias on the parameters whose memory a call owns).
+          ref: v0.1.6
           path: oglyph
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.23: every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push, which takes each channel's size from its image; compute shaders write rgba16f storage images; o3d v0.1.13 pins it, and ovg v0.1.32, pinned to v0.1.22, builds on it).
-          ref: v0.1.23
+          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.24: Odin dev-2026-12, under which the x86-64 JIT takes its math helpers' results through memory, as the C ABI now returns an 8-wide vector in two registers on a build without AVX; DXBC removed; every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push; o3d v0.1.14 and ovg v0.1.33 pin it).
+          ref: v0.1.24
           path: oksl
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oplat
-          # Pinned like oksl: the window, input, GPU (Vulkan, Metal) and sound every package draws and plays through (v0.1.13: every texture is initialized, gpu.texture_init, before its first use, and a recorder begins again only once its last submit is done; since v0.1.11, textures placed in shared blocks that grow as needed, or in a caller's heaps; on Metal a submit waits only for the fences it needs, a pass's vertex stage overlaps the pass before it, and compute chains stay in one encoder; storage textures of many levels and in RGBA16_Float).
+          # Pinned like oksl: the window, input, GPU (Vulkan, Metal) and sound every package draws and plays through (v0.1.13, unchanged on Odin dev-2026-12: every texture is initialized, gpu.texture_init, before its first use, and a recorder begins again only once its last submit is done; since v0.1.11, textures placed in shared blocks that grow as needed, or in a caller's heaps; on Metal a submit waits only for the fences it needs, a pass's vertex stage overlaps the pass before it, and compute chains stay in one encoder; storage textures of many levels and in RGBA16_Float).
           ref: v0.1.13
           path: oplat
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oicut
-          # Pinned like ottis: onimite decodes and encodes through oicut v0.1.15 (ovg and o3d pin v0.1.10, whose decoders and encoders it keeps; v0.1.15's Vulkan Video encoder begins every coding scope as the validation layer requires, its streams unchanged): H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; odawg and ottis at their pins build against it.
-          ref: v0.1.15
+          # Pinned like ottis: onimite decodes and encodes through oicut v0.1.16 (ovg, o3d, odawg and ottis pin it too; Odin dev-2026-12: #soa columns as slices, SIMD adler32 in the PNG encoder, #no_alias on its kernels, its streams unchanged): H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; odawg and ottis at their pins build against it.
+          ref: v0.1.16
           path: oicut
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ottis
           # Pinned: ottis is released on its own; a new tag is taken on purpose.
-          ref: v0.1.1
+          ref: v0.1.2
           path: ottis
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/o3d
-          # Pinned like ottis: o3d is released on its own (v0.1.13: custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute; every texture it makes initialized before its first use).
-          ref: v0.1.13
+          # Pinned like ottis: o3d is released on its own (v0.1.14: Odin dev-2026-12; 3MF and USDZ read through core:archive/zip and core:encoding/xml, its own XML copy gone; custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute).
+          ref: v0.1.14
           path: o3d
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/odawg
-          # Pinned like ottis: odawg is released on its own (v0.1.2: a track whose instrument a lane moves splits into voice groups).
-          ref: v0.1.2
+          # Pinned like ottis: odawg is released on its own (v0.1.3: Odin dev-2026-12; notes sorted by a total key, so a machine's simultaneous hits keep one voice order; #no_alias on its oscillators, effects and sums; a worker's voices in one #soa table).
+          ref: v0.1.3
           path: odawg
 
       - uses: ./onimite/.github/actions/setup-toolchain
@@ -144,54 +144,54 @@ jobs:
         with:
           repository: defnotmid/ovg
           path: ovg
-          ref: v0.1.32
+          ref: v0.1.33
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ocurves
-          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.4: FORMAT 2 grids, which o3d v0.1.13 and ovg v0.1.32 read, one ocurves for both; a hairline through pixel centres covers them in full).
-          ref: v0.1.4
+          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.5: Odin dev-2026-12, a cell's steps sorted with slice.sort_by; FORMAT 2 grids, which o3d v0.1.14 and ovg v0.1.33 read, one ocurves for both; a hairline through pixel centres covers them in full).
+          ref: v0.1.5
           path: ocurves
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oglyph
-          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.1.5, ovg's pin).
-          ref: v0.1.5
+          # Pinned like ovg: fonts, font collections, text shaping, bidi and line breaks, which ovg draws through (v0.1.6, ovg's pin: Odin dev-2026-12, #no_alias on the parameters whose memory a call owns).
+          ref: v0.1.6
           path: oglyph
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.23: every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push, which takes each channel's size from its image; compute shaders write rgba16f storage images; o3d v0.1.13 pins it, and ovg v0.1.32, pinned to v0.1.22, builds on it).
-          ref: v0.1.23
+          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.24: Odin dev-2026-12, under which the x86-64 JIT takes its math helpers' results through memory, as the C ABI now returns an 8-wide vector in two registers on a build without AVX; DXBC removed; every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push; o3d v0.1.14 and ovg v0.1.33 pin it).
+          ref: v0.1.24
           path: oksl
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oplat
-          # Pinned like oksl: the window, input, GPU (Vulkan, Metal) and sound every package draws and plays through (v0.1.13: every texture is initialized, gpu.texture_init, before its first use, and a recorder begins again only once its last submit is done; since v0.1.11, textures placed in shared blocks that grow as needed, or in a caller's heaps; on Metal a submit waits only for the fences it needs, a pass's vertex stage overlaps the pass before it, and compute chains stay in one encoder; storage textures of many levels and in RGBA16_Float).
+          # Pinned like oksl: the window, input, GPU (Vulkan, Metal) and sound every package draws and plays through (v0.1.13, unchanged on Odin dev-2026-12: every texture is initialized, gpu.texture_init, before its first use, and a recorder begins again only once its last submit is done; since v0.1.11, textures placed in shared blocks that grow as needed, or in a caller's heaps; on Metal a submit waits only for the fences it needs, a pass's vertex stage overlaps the pass before it, and compute chains stay in one encoder; storage textures of many levels and in RGBA16_Float).
           ref: v0.1.13
           path: oplat
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oicut
-          # Pinned like ottis: onimite decodes and encodes through oicut v0.1.15 (ovg and o3d pin v0.1.10, whose decoders and encoders it keeps; v0.1.15's Vulkan Video encoder begins every coding scope as the validation layer requires, its streams unchanged): H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; odawg and ottis at their pins build against it.
-          ref: v0.1.15
+          # Pinned like ottis: onimite decodes and encodes through oicut v0.1.16 (ovg, o3d, odawg and ottis pin it too; Odin dev-2026-12: #soa columns as slices, SIMD adler32 in the PNG encoder, #no_alias on its kernels, its streams unchanged): H.264 / H.265 by the system (VideoToolbox, Vulkan Video, Media Foundation on Windows, else the system's libavcodec, loaded at run time), natively only with -define:OICUT_PATENTED=true; AV1 (render --codec av1, clips) natively in every build; odawg and ottis at their pins build against it.
+          ref: v0.1.16
           path: oicut
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ottis
           # Pinned: ottis is released on its own; a new tag is taken on purpose.
-          ref: v0.1.1
+          ref: v0.1.2
           path: ottis
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/o3d
-          # Pinned like ottis: o3d is released on its own (v0.1.13: custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute; every texture it makes initialized before its first use).
-          ref: v0.1.13
+          # Pinned like ottis: o3d is released on its own (v0.1.14: Odin dev-2026-12; 3MF and USDZ read through core:archive/zip and core:encoding/xml, its own XML copy gone; custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute).
+          ref: v0.1.14
           path: o3d
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/odawg
-          # Pinned like ottis: odawg is released on its own (v0.1.2: a track whose instrument a lane moves splits into voice groups).
-          ref: v0.1.2
+          # Pinned like ottis: odawg is released on its own (v0.1.3: Odin dev-2026-12; notes sorted by a total key, so a machine's simultaneous hits keep one voice order; #no_alias on its oscillators, effects and sums; a worker's voices in one #soa table).
+          ref: v0.1.3
           path: odawg
 
       - uses: ./onimite/.github/actions/setup-toolchain

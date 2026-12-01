@@ -2183,7 +2183,7 @@ l_gunzip :: proc "c" (L: ^lua.State) -> c.int {
 	defer delete(data)
 	problem := fmt.tprint(read_err) if read_err != nil else ""
 	if problem == "" {
-		if err := deflate.inflate_gzip(&data, packed); err != nil do problem = fmt.tprint(err)
+		if err := deflate.decompress_gzip(&data, packed); err != nil do problem = fmt.tprint(err)
 	}
 	if problem != "" {
 		msg := fmt.tprintf("gunzip(%q): %s", name, problem)

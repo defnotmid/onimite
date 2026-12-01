@@ -22,12 +22,16 @@ and copies the WAVs into `media/`; the film places them at the story's events.
   original's, baked by `studio.sksl` and used as the `environment`; the floor mirrors the
   scene through the view's `reflector`.
 - **The performance** (`story.lua`) is a list of keys with the original's easings; the
-  throw is `physics3d{}`, whose contacts place the clatters, sparks and camera shake.
+  throw is `physics3d{}`, whose contacts place the clatters, sparks and camera shake. From
+  the "a"'s return on, a second `physics3d{}` holds the arm's forearm, wrist, hand and
+  fingers as kinematic bodies on the keys and each placed letter as a body resting in its
+  slot, so what the arm touches moves as it would.
 - The beam is 16 additive cones, the dust and sparks are particle emitters, and each shot's
   lens (its camera's `focus` and `f_stop`) keeps sharp what the original racks focus on.
 
 What differs from fframes: the throw is Box3D's, so the letter lands on its face and the
-robot picks it up from behind; the letters' slots follow Inter's kerning; the swing's
+robot picks it up from behind; the arm touches the letters physically, so the swing after
+the "a" is placed knocks it over, where the original's arm passes through it; the letters' slots follow Inter's kerning; the swing's
 motion blur is onimite's `motion_blur` with the original's half-open shutter (the original
 averages three moments of it); the
 dust moves with the beam and the sparks are dots rather than bright streaks; the bins on

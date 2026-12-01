@@ -1314,7 +1314,7 @@ reflect_object :: proc(v: any, depth: int) -> json.Object {
 			continue
 		}
 		fv := reflect.struct_field_value(v, f)
-		if f.is_using {
+		if .Using in f.flags {
 			// Its fields read as the struct's own (a shape's style).
 			for name, jv in reflect_object(fv, depth) {
 				obj[name] = jv
@@ -1341,32 +1341,32 @@ reflect_value :: proc(v: any, depth: int) -> (json.Value, bool) {
 	}
 	ti := runtime.type_info_base(type_info_of(v.id))
 	#partial switch info in ti.variant {
-	case runtime.Type_Info_Integer:
+	case ^runtime.Type_Info_Integer:
 		x, _ := reflect.as_i64(v)
 		return json.Integer(x), true
-	case runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Float:
 		x, _ := reflect.as_f64(v)
 		return json.Float(x), true
-	case runtime.Type_Info_Boolean:
+	case ^runtime.Type_Info_Boolean:
 		x, _ := reflect.as_bool(v)
 		return json.Boolean(x), true
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		x, _ := reflect.as_string(v)
 		return json.String(x), true
-	case runtime.Type_Info_Enum:
+	case ^runtime.Type_Info_Enum:
 		return json.String(fmt.tprint(v)), true
-	case runtime.Type_Info_Union:
+	case ^runtime.Type_Info_Union:
 		inner := reflect.get_union_variant(v)
 		if inner.data == nil {
 			return nil, true
 		}
 		return reflect_value(inner, depth)
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		if depth >= 2 {
 			return nil, false
 		}
 		return reflect_object(v, depth + 1), true
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		if info.count > 16 {
 			return nil, false
 		}
@@ -1379,7 +1379,7 @@ reflect_value :: proc(v: any, depth: int) -> (json.Value, bool) {
 			append(&arr, x)
 		}
 		return arr, true
-	case runtime.Type_Info_Slice, runtime.Type_Info_Dynamic_Array:
+	case ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array:
 		return json.Integer(reflect.length(v)), true
 	}
 	return nil, false
