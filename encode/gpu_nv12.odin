@@ -67,6 +67,8 @@ GPU_NV12_Slot :: struct {
 	frame:    int,
 	// The encoder's number for the frame once handed to it (`write_nv12`).
 	queued:   i64,
+	// `target` initialized (gpu.texture_init), in the slot's first frame.
+	ready:    bool,
 }
 
 // rgba_to_nv12.comp's push block, field for field.
@@ -154,6 +156,10 @@ gpu_nv12_begin :: proc(g: ^GPU_NV12) -> (target: gpu.Texture, recorder: ^gpu.Rec
 	g.open = (g.head + g.count) % GPU_NV12_SLOTS
 	s := &g.slots[g.open]
 	gpu.begin(&s.recorder)
+	if !s.ready {
+		gpu.texture_init(&s.recorder, s.target)
+		s.ready = true
+	}
 	return s.target, &s.recorder
 }
 

@@ -116,6 +116,17 @@ picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false) -> Picture {
 		if err != .None {
 			return {}
 		}
+		// Initialized at once, in an upload of its own, so whichever thread
+		// first uses it (a write, or a render into it) finds it ready.
+		sync.guard(&ps.mutex)
+		u, ok := upload_take(ps)
+		if !ok {
+			gpu.texture_destroy(ps.device, texture)
+			return {}
+		}
+		gpu.begin(&u.recorder)
+		gpu.texture_init(&u.recorder, texture)
+		u.point = gpu.submit(&u.recorder)
 		return {texture = texture, serial = sync.atomic_add(&ps.serials, 1) + 1, size = size}
 	}
 	sync.guard(&ps.mutex)
@@ -142,14 +153,8 @@ picture_write :: proc(ps: ^Pictures, p: Picture, pixels: []u8, rect: [4]u32, wai
 	if p.texture != 0 {
 		d := ps.device
 		sync.guard(&ps.mutex)
-		// The upload taken in turn, free once its last submit is done.
-		u := &ps.uploads[ps.upload]
-		ps.upload = (ps.upload + 1) % PICTURE_UPLOADS
-		if !u.ready {
-			if gpu.recorder_init(d, &u.recorder) != .None do return
-			u.ready = true
-		}
-		_ = gpu.wait(d, u.point)
+		u, ok := upload_take(ps)
+		if !ok do return
 		if u.size < n {
 			if u.slab != 0 do gpu.slab_destroy(d, u.slab)
 			slab, err := gpu.slab_create(d, .Cpu_Write, max(n, 2 * u.size))
@@ -175,6 +180,20 @@ picture_write :: proc(ps: ^Pictures, p: Picture, pixels: []u8, rect: [4]u32, wai
 	start := len(ps.bytes)
 	append(&ps.bytes, ..pixels[:n])
 	append(&ps.ops, Picture_Op{key = p.key, kind = .Write, rect = rect, bytes = start})
+}
+
+// The next upload, taken in turn and free once its last submit is done
+// (under `ps.mutex`); false when its recorder won't start.
+@(private = "file")
+upload_take :: proc(ps: ^Pictures) -> (^Picture_Upload, bool) {
+	u := &ps.uploads[ps.upload]
+	ps.upload = (ps.upload + 1) % PICTURE_UPLOADS
+	if !u.ready {
+		if gpu.recorder_init(ps.device, &u.recorder) != .None do return nil, false
+		u.ready = true
+	}
+	_ = gpu.wait(ps.device, u.point)
+	return u, true
 }
 
 // Lets go of `p`, for any thread: a texture is destroyed by the window's

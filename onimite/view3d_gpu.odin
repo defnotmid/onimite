@@ -204,6 +204,9 @@ Frame_Blur_Gpu :: struct {
 	tables:     o3d_gpu.Motion_Tables,
 	color, out: gpu.Texture,
 	size:       [2]u32,
+	// `color` and `out` were made since the last blur: initialized
+	// (gpu.texture_init) in the recorder that uses them next.
+	fresh:      bool,
 }
 
 frame_blur_gpu_destroy :: proc(g: ^View3d_Gpu, b: ^Frame_Blur_Gpu) {
@@ -247,6 +250,7 @@ frame_blur_gpu :: proc(g: ^View3d_Gpu, b: ^Frame_Blur_Gpu, vgb: ^vggpu.Gpu_Backe
 		b.color, e1 = gpu.texture_create(d, desc)
 		b.out, e2 = gpu.texture_create(d, desc)
 		b.size = size
+		b.fresh = true
 		if e1 != .None || e2 != .None {
 			for t in ([]gpu.Texture{b.color, b.out}) {
 				if t != 0 do gpu.texture_destroy(d, t)
@@ -265,6 +269,11 @@ frame_blur_gpu :: proc(g: ^View3d_Gpu, b: ^Frame_Blur_Gpu, vgb: ^vggpu.Gpu_Backe
 	}
 	// After the frame's draws (a barrier also waits for earlier submits).
 	gpu.barrier(r, {.Color_Output}, {.Fragment})
+	if b.fresh {
+		gpu.texture_init(r, b.color)
+		gpu.texture_init(r, b.out)
+		b.fresh = false
+	}
 	err: o3d.Error
 	if !blit(&g.blit, r, target, b.color, o3d_gpu.LIGHT_FORMAT, .Nearest) {
 		err = .Device
