@@ -28,11 +28,12 @@ svg { markup = [[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><ci
   `stroke` (inherited by descendants), `visible`. `visible = true` shows an element the file
   hides with `display="none"`, so one SVG can hold a sprite's alternate parts (eyes open and
   closed, two frames of a spark) for a script to swap (`examples/common/pip.lua`).
-- Supported: shapes, paths, groups, `use`/`symbol`/nested `svg`, CSS, gradients, patterns,
-  clip paths, masks, every SVG 1.1 filter primitive (feImage of images, not elements), blend
-  modes, dashes, text, tspans and textPath (not nested; no vertical text), embedded or
-  media-relative images. Unsupported (markers, ...) and override
-  ids the document lacks are warnings naming the file.
+- Supported: shapes, paths, markers (with `context-fill`/`context-stroke`), `paint-order`,
+  groups, `use`/`symbol`/nested `svg`, CSS, gradients, patterns, clip paths, masks, every SVG
+  1.1 filter primitive (feImage of images, not elements), blend modes, dashes, text, tspans
+  and textPath (not nested; no vertical text), embedded or media-relative images.
+  Unsupported features (tref, textLength, CSS filter functions, ...) and override ids the
+  document lacks are warnings naming the file.
 
 ## Lottie animations
 

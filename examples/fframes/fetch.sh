@@ -21,18 +21,22 @@ for wav in "$HERE/shader_mode/media/reference-audio.wav" "$FF/examples/shader-mo
 	[ -f "$wav" ] || ffmpeg -v error -f lavfi -i "sine=frequency=220:duration=31" -ar 48000 -ac 2 "$wav"
 done
 
-# arm's score and effects aren't in fframes' repository either: its arm-soundtrack binary
-# (built by `cargo build --release -p arm-example` in third_party/fframes, which
-# tools/bench.sh facts and visual do) writes them into examples/arm/dynamic_media, and both sides
-# play those files.
-ARM_SOUNDS="$FF/examples/arm/dynamic_media"
-if [ ! -f "$ARM_SOUNDS/music.wav" ]; then
-	if [ -x "$FF/target/release/arm-soundtrack" ]; then
-		( cd "$FF/examples/arm" && "$FF/target/release/arm-soundtrack" >/dev/null )
-	else
+# arm's, assembly's and overdrive's sounds aren't in fframes' repository either: each one's
+# <name>-soundtrack binary (built by `cargo build --release -p <name>-example` in third_party/fframes,
+# which tools/bench.sh facts and visual do) writes them into examples/<name>/dynamic_media, where
+# fframes' renders read them. They are made again on every run, from the binary built at the pinned
+# commit, so a moved pin never leaves the last one's sounds behind. arm's port plays fframes' files;
+# assembly's and overdrive's make their own sound.
+for ex in arm assembly overdrive; do
+	sounds="$FF/examples/$ex/dynamic_media"
+	if [ -x "$FF/target/release/$ex-soundtrack" ]; then
+		rm -rf "${sounds:?}"
+		( cd "$FF/examples/$ex" && "$FF/target/release/$ex-soundtrack" >/dev/null )
+	elif [ "$ex" = arm ]; then
 		echo "fetch.sh: arm's sounds need fframes' arm-soundtrack: cd third_party/fframes && cargo build --release -p arm-example, then run fetch.sh again" >&2
 	fi
-fi
+done
+ARM_SOUNDS="$FF/examples/arm/dynamic_media"
 if [ -f "$ARM_SOUNDS/music.wav" ]; then
 	mkdir -p "$HERE/arm/media"
 	cp "$ARM_SOUNDS"/*.wav "$HERE/arm/media/"

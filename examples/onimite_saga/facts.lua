@@ -18,7 +18,7 @@ end
 -- Short names for the reload chart's columns, by race row.
 local SHORT = { made_of_motion = "made", fframes_intro = "intro", audio_announce = "audio", shader_mode = "shader",
   conference = "conf", motion_graphics = "motion", mg_install = "install", low_poly_art = "lowpoly",
-  pixel_memory = "pixel", lottie_launch = "lottie", svg_in_3d = "svg3d", neon_triangle = "neon", signal_lab = "signal",
+  pixel_memory = "pixel", neon_triangle = "neon", signal_lab = "signal",
   teej_podcast = "teej" }
 function M.short(name) return SHORT[name] or name end
 

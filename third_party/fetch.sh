@@ -19,4 +19,4 @@ fetch_repo() {
 }
 
 # The Rust original oframes ports and benchmarks against (tools/bench.sh).
-fetch_repo "fframes" "https://github.com/dmtrKovalenko/fframes.git" "69174f0187b5d8e92329246898f70250b59f08f2" # v1.3.0
+fetch_repo "fframes" "https://github.com/dmtrKovalenko/fframes.git" "aefe56fd3dbe12e0c652bdc8857881f3c02dd500" # v1.4.0

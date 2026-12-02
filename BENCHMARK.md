@@ -112,7 +112,7 @@ Notes on the pairs:
 
 - fframes runs each example as it ships: its renderer (Skia on Vulkan, or
   its CPU renderer) and libx264 at the example's CRF. onimite runs as it
-  ships: SDL_GPU (Vulkan here) and Vulkan Video H.264 at constant QP 23.
+  ships: oplat's GPU (Vulkan here) and Vulkan Video H.264 at constant QP 23.
   Quality isn't matched, so file sizes aren't an equal-quality comparison.
 - `shaders` and `neon_triangle`: fframes' default CPU renderer draws no
   shader layers, so its time understates the work.

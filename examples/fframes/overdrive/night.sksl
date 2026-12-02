@@ -1,12 +1,14 @@
-// fframes-three-d's `Environment::studio()` (its Studio::radiance), as an equirectangular
-// image for bake{}: a dim sky to ground gradient and four softboxes, a large key light above
-// at the front left, a strip on the right, a rim strip behind and a soft light above. It is
-// drawn relative to its brightest light, the key at 3.3, and in sRGB; the views'
-// environment_intensity puts the 3.3 back.
+// The night road's sky for its reflections (the original's Environment::Studio), as an
+// equirectangular image for bake{}: a dark violet horizon between a night sky and black
+// ground, a cool key light above, a cyan neon strip on the right, a magenta one on the left
+// and a long warm strip of street lights behind. It is drawn relative to its brightest light,
+// the neon at 3, and in sRGB; the view's environment_intensity puts the 3 back.
 uniform float3 iResolution;
 
-const float PEAK = 3.3;
+const float PEAK = 3.0;
 
+float lin(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 hex(float r, float g, float b) { return float3(lin(r / 255.0), lin(g / 255.0), lin(b / 255.0)); }
 float srgb(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
 
 // a softbox `w` x `h` degrees toward `dir` (its width along the horizon), its edges soft
@@ -29,13 +31,13 @@ half4 main(float2 p) {
   float2 uv = p / iResolution.xy;                 // equirectangular: u around, v down
   float lon = uv.x * 6.2831853, lat = (0.5 - uv.y) * 3.14159265;
   float3 d = float3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
-  float3 horizon = float3(0.12, 0.12, 0.13);
-  float3 c = d.y >= 0.0 ? mix(horizon, float3(0.05, 0.055, 0.065), smoothstep(0.0, 0.43, d.y))
-                        : mix(horizon, float3(0.02, 0.02, 0.022), smoothstep(0.0, 0.08, -d.y));
-  c += box(d, float3(-0.6, 0.75, 0.6), 50.0, 30.0, float3(3.2, 3.2, 3.3));
-  c += box(d, float3(1.0, 0.2, 0.15), 14.0, 70.0, float3(2.4, 2.45, 2.6));
-  c += box(d, float3(-0.3, 0.35, -1.0), 70.0, 8.0, float3(1.8, 1.9, 2.1));
-  c += box(d, float3(0.0, 1.0, 0.0), 40.0, 40.0, float3(0.9, 0.9, 0.95));
+  float3 horizon = hex(42.0, 24.0, 56.0);
+  float3 c = d.y >= 0.0 ? mix(horizon, hex(10.0, 13.0, 28.0), smoothstep(0.0, 0.43, d.y))
+                        : mix(horizon, hex(4.0, 4.0, 6.0), smoothstep(0.0, 0.08, -d.y));
+  c += box(d, float3(-0.3, 1.0, 0.4), 60.0, 34.0, hex(188.0, 208.0, 255.0) * 2.2);
+  c += box(d, float3(1.0, 0.25, 0.1), 10.0, 80.0, hex(34.0, 232.0, 255.0) * 3.0);
+  c += box(d, float3(-1.0, 0.25, -0.2), 10.0, 80.0, hex(255.0, 43.0, 214.0) * 3.0);
+  c += box(d, float3(0.0, 0.12, -1.0), 140.0, 4.0, hex(255.0, 176.0, 112.0) * 1.2);
   c = clamp(c / PEAK, 0.0, 1.0);
   return half4(half(srgb(c.r)), half(srgb(c.g)), half(srgb(c.b)), 1.0);
 }

@@ -54,7 +54,7 @@ void main() {
 
 blit_init :: proc(b: ^Blit, d: ^gpu.Device) -> bool {
 	b^ = {device = d}
-	p, _, ok := oksl.compile_pipeline({vertex = BLIT_VERT, fragment = BLIT_FRAG}, {layout = .Oplat, no_cpu = true, no_spirv = ODIN_OS == .Darwin, no_msl = ODIN_OS != .Darwin})
+	p, _, ok := oksl.compile_pipeline({vertex = BLIT_VERT, fragment = BLIT_FRAG}, {no_cpu = true, no_spirv = ODIN_OS == .Darwin, no_msl = ODIN_OS != .Darwin})
 	defer oksl.destroy_pipeline(p)
 	// The shaders are fixed, so failing to compile them is oksl's bug.
 	assert(ok, "the blit's shaders don't compile")

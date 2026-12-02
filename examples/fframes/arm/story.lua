@@ -112,18 +112,18 @@ function S.new(letters, word_z, rack_z)
     return rel
   end
 
-  -- asleep in the dark lab; the eye boots
+  -- asleep in the dark lab: the lights flicker on, then the eye boots
   keys[1] = { t = 0, q = A.solve({ 0.05, 0.24, 0.95 }, A.looking({ 0.05, -1, 0.45 }, 0.25), { 0, 0.4, 1, 0, 0.8, 0 }),
     gap = 0.03, ease = SMOOTH, alive = 0.15 }
-  beats.wake = 0.8
-  sound(0.75, "boot"); say(0.8, "BOOT  OD-ARM 7.2 ...... OK")
-  hold(2.0, 0.15)
-  -- waking: a tired lift with a sag, a stretch (the lights flicker on), then curiosity
+  beats.lights = 0.7; sound(beats.lights, "lights")
+  hold(1.6, 0.15)
+  beats.wake = 1.6
+  sound(1.55, "boot"); say(1.6, "BOOT  OD-ARM 7.2 ...... OK")
+  -- waking: a tired lift with a sag, a stretch, then curiosity
   look(0.9, { 0.1, 0.62, 0.95 }, { 0.2, 0, 2.2 }, 0.15, { "in_back", 0.4 }, 0.3)
   nudge(0.35, { 0, 0.08, 0.1, 0, 0.25, 0 }, SMOOTH, 0.2)
   blink(tnow + 0.1); sound(tnow + 0.1, "blink")
   look(0.75, { 0, 2.15, 0.55 }, { 0, 3.5, 1.4 }, 0, out_back(1.6), 0)
-  beats.lights = tnow - 0.2; sound(beats.lights, "lights")
   grip(0.2, OPEN)
   look(0.55, { 0.25, 1.35, 1.05 }, S.HELLO, 0.35, out_back(1.2), 0.5)
   sound(tnow - 0.2, "curious"); say(tnow - 0.2, "VISION ONLINE  FACE DETECTED")

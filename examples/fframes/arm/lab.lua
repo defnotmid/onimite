@@ -1,9 +1,8 @@
 -- The lab (fframes' lab.rs): a polished concrete floor that mirrors the scene, the robot
--- cell's paint, the walls, benches with monitors, shelves of bins, the letter rack, the lights
--- and the studio light. The textures the original generates (the concrete's colour, roughness,
--- occlusion and normals, the cell's paint and stencils, the calibration grid, the monitors'
--- screens) are baked when the script loads; the concrete repeats in world space every 2.4 m
--- (two by two slabs).
+-- cell's paint, the walls, benches with monitors, the letter rack, the lights and the studio
+-- light. The textures the original generates (the concrete's colour and roughness, the cell's
+-- paint and stencils) are baked when the script loads; the concrete repeats in world space
+-- every 2.4 m (two by two slabs).
 
 local A = require("arm")
 local L = {}
@@ -16,15 +15,14 @@ local FONT = "Inter 18pt"
 -- ------------------------------------------------------------------ the textures
 
 -- The polished concrete, as lab.rs generates it: the colour (slab tones, mottling, fine
--- noise, specks, scuffs, 4 mm seams), roughness and occlusion, and the normals of the seams
--- and bumps. One GLSL program, `uKind` choosing the map.
+-- noise, specks, scuffs, 4 mm seams) and the roughness (in green, as glTF keeps it). One GLSL
+-- program, `uKind` choosing the map.
 local CONCRETE = [[
 #version 300 es
 precision highp float;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 color;
 uniform float uKind;
-uniform float uSize;
 float hash(uint n) {
   uint x = (n * 0x9E3779B9u) ^ 0x85EBCA6Bu;
   x ^= x >> 16u; x *= 0x7FEB352Du; x ^= x >> 15u; x *= 0x846CA68Bu; x ^= x >> 16u;
@@ -54,7 +52,6 @@ float seam(vec2 p) {
   float w = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) / 2.0 * 2.4;
   return 1.0 - clamp((w - 0.002) / 0.003, 0.0, 1.0);
 }
-float height(vec2 p) { return -0.004 * seam(p) + 0.0005 * fbm(p, 3u); }
 void main() {
   if (uKind < 0.5) {
     float slab = hash(uint(uv.x * 2.0) * 3u + uint(uv.y * 2.0) * 7u + 11u) * 0.05;
@@ -63,42 +60,10 @@ void main() {
     float l = 0.52 + slab + (fbm(uv, 3u) - 0.5) * 0.1 + (noise(uv * 256.0, 256, 9u) - 0.5) * 0.04 - speck - scuff;
     float g = floor(clamp(l * (1.0 - 0.35 * seam(uv)) * 255.0, 0.0, 255.0));
     color = vec4(g, floor(min(g * 1.005, 255.0)), floor(min(g * 1.02, 255.0)), 255.0) / 255.0;
-  } else if (uKind < 1.5) {
-    float r = clamp(0.32 + (fbm(uv + vec2(0.17, 0.41), 13u) - 0.5) * 0.35 + seam(uv) * 0.4, 0.12, 1.0);
-    color = vec4(1.0 - 0.6 * seam(uv), r, 0.0, 1.0);
   } else {
-    float e = 1.0 / uSize, m = e * 2.4;
-    float dx = (height(uv + vec2(e, 0.0)) - height(uv - vec2(e, 0.0))) / (2.0 * m);
-    float dz = (height(uv + vec2(0.0, e)) - height(uv - vec2(0.0, e))) / (2.0 * m);
-    color = vec4(normalize(vec3(-dx, dz, 1.0)) * 0.5 + 0.5, 1.0);
+    float r = clamp(0.32 + (fbm(uv + vec2(0.17, 0.41), 13u) - 0.5) * 0.35 + seam(uv) * 0.4, 0.12, 1.0);
+    color = vec4(1.0, r, 0.0, 1.0);
   }
-}]]
-
--- the monitors' screen: a grid, a trace and a level meter
-local SCREEN = [[
-#version 300 es
-precision highp float;
-layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;
-float line(float d, float w) { return 1.0 - smoothstep(0.0, w, abs(d)); }
-void main() {
-  float grid = max(line(fract(uv.x * 8.0) - 0.5, 0.06), line(fract(uv.y * 5.0) - 0.5, 0.06));
-  float trace = line(uv.y - 0.5 - 0.18 * sin(uv.x * 19.0) * cos(uv.x * 3.0 + 1.0), 0.012);
-  float l = min(max(0.1 * grid + trace, (uv.x > 0.86 && uv.y > 0.4) ? 0.8 : 0.0), 1.0);
-  color = vec4(floor(vec3(40.0, 190.0, 255.0) * l) / 255.0, 1.0);
-}]]
-
--- the eye's beam fades along its length: bright near the lamp, gone at its end
-local BEAM = [[
-#version 300 es
-precision highp float;
-layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;
-void main() {
-  float a = uv.y;
-  float f = pow(1.0 - a, 1.6) * smoothstep(0.0, 0.06, a);
-  f = f <= 0.0031308 ? f * 12.92 : 1.055 * pow(f, 1.0 / 2.4) - 0.055;
-  color = vec4(vec3(f), 1.0);
 }]]
 
 -- The cell's floor paint, 6 x 5.05 m at 340 px a metre, x from -3 and z from -2.35: the hazard
@@ -134,39 +99,16 @@ local function paint()
   end)
 end
 
--- The calibration grid in the tray: 5 cm cells, a thick line every 25 cm, 3.45 x 0.55 m.
-local GRID_W, GRID_H = 2048, 326
-local function grid()
-  rect { x = 0, y = 0, w = GRID_W, h = GRID_H, fill = "#a8aaa7" }
-  local s = GRID_W / 3.45
-  for i = 0, 69 do
-    local w = i % 5 == 0 and 3 or 0.9
-    rect { x = i * 0.05 * s - w / 2, y = 0, w = w, h = GRID_H, fill = w > 1 and "#50545a" or "#7c7f80" }
-  end
-  for i = 0, 11 do
-    local w = i % 5 == 0 and 3 or 0.9
-    rect { x = 0, y = i * 0.05 * s - w / 2, w = GRID_W, h = w, fill = w > 1 and "#50545a" or "#7c7f80" }
-  end
-end
-
 -- The textures, drawn once (with mipmaps): a size x size image of the concrete's map `kind`,
--- the paint, the grid, the screens, the beam's fade, the particles' dot and the studio light.
+-- the paint and the studio light.
 local function concrete(name, kind, size)
   bake { name = name, w = size, h = size, draw = function()
-    shader { glsl = CONCRETE, x = 0, y = 0, w = size, h = size, uniforms = { uKind = kind, uSize = size } }
+    shader { glsl = CONCRETE, x = 0, y = 0, w = size, h = size, uniforms = { uKind = kind } }
   end }
 end
 concrete("concrete", 0, 1024)
-concrete("concrete_orm", 1, 512)
-concrete("concrete_n", 2, 1024)
+concrete("concrete_rough", 1, 512)
 bake { name = "paint", w = math.floor(PAINT_W * PPM), h = math.floor(PAINT_H * PPM), background = "transparent", draw = paint }
-bake { name = "grid", w = GRID_W, h = GRID_H, draw = grid }
-bake { name = "screen", w = 256, h = 160, draw = function() shader { glsl = SCREEN, x = 0, y = 0, w = 256, h = 160 } end }
-bake { name = "beam", w = 4, h = 256, draw = function() shader { glsl = BEAM, x = 0, y = 0, w = 4, h = 256 } end }
-bake { name = "dot", w = 64, h = 64, background = "transparent", draw = function()
-  circle { cx = 32, cy = 32, r = 32, fill = radial_gradient { cx = 32, cy = 32, r = 32,
-    stops = { { 0, "#ffffff" }, { 0.3, "#ffffff" }, { 0.65, "#7f7f7f" }, { 1, "#00000000" } } } }
-end }
 -- the studio, relative to its brightest light (3.2): the environment at L.STUDIO_PEAK
 L.STUDIO, L.STUDIO_PEAK = bake { name = "studio", w = 1024, h = 512, draw = function()
   shader { src = "studio.sksl", x = 0, y = 0, w = 1024, h = 512 }
@@ -189,11 +131,10 @@ function L.build(rack_z)
   local out = {}
   out[#out + 1] = flat(60, 60, 0, 0, 0, { type = "MeshStandardMaterial", roughness = 1, reflector = true,
     environment_intensity = 0.9,
-    map = "concrete", normal_map = "concrete_n", roughness_map = "concrete_orm", ao_map = "concrete_orm",
+    map = "concrete", roughness_map = "concrete_rough",
     projection = "world", projection_scale = 1 / 2.4, projection_sharpness = 8 })
   out[#out + 1] = flat(PAINT_W, PAINT_H, PAINT_X + PAINT_W / 2, 0.003, PAINT_Z + PAINT_H / 2,
     { type = "MeshStandardMaterial", map = "paint", transparent = true, roughness = 0.6 })
-  out[#out + 1] = flat(3.45, 0.55, 0, 0.0025, 1.25, { type = "MeshStandardMaterial", map = "grid", roughness = 0.7 })
   -- walls far away, with panel seams and light strips
   local wall = mat("#c9ccd0", 0.8)
   out[#out + 1] = box(30, 7, 0.3, wall, { 0, 3.5, -9 })
@@ -207,26 +148,9 @@ function L.build(rack_z)
   for _, x in ipairs { -4.5, 3.2 } do
     out[#out + 1] = rbox(2.6, 0.06, 0.8, 0.02, 2, mat("#d7d9dc", 0.5), { x, 0.92, -7.9 })
     out[#out + 1] = rbox(2.5, 0.85, 0.7, 0.03, 2, mat("#b4b8bd", 0.6), { x, 0.44, -7.95 })
-    out[#out + 1] = rbox(0.5, 0.35, 0.05, 0.02, 2, mat("#1b1c1f", 0.15), { x - 0.6, 1.2, -8.1 })
-    local screen = { type = "PlaneGeometry", width = 0.5, height = 0.35 }
-    out[#out + 1] = { geometry = screen, position = { x - 0.6, 1.2, -8.074 },
-      material = mat("#1b1c1f", 0.15, 0, { emissive = "#ffffff", emissive_intensity = 1.2, emissive_map = "screen" }) }
+    out[#out + 1] = rbox(0.5, 0.35, 0.05, 0.02, 2, mat("#1b1c1f", 0.5, 0, { emissive = "#86c6ff", emissive_intensity = 0.6 }),
+      { x - 0.6, 1.2, -8.1 })
   end
-  -- shelves with parts bins: one instanced mesh, a colour each
-  local shelf = mat("#8d9196", 0.45, 1)
-  local ys = { 0.3, 0.82, 1.34, 1.86 }
-  for _, y in ipairs(ys) do out[#out + 1] = box(4.5, 0.03, 0.5, shelf, { -0.6, y, -8.58 }) end
-  for _, x in ipairs { -2.85, -0.6, 1.65 } do out[#out + 1] = box(0.04, 2, 0.5, shelf, { x, 1, -8.58 }) end
-  local colors, bins = { "#2f6fd0", "#2f6fd0", "#2f6fd0", "#f2bd00", "#d8422b", "#9ea3a8" }, {}
-  for row = 0, 3 do
-    for i = 0, 9 do
-      if hash(row * 10 + i, 1) > 0.12 then
-        local color = colors[math.floor(hash(row * 10 + i, 2) * 6) + 1]
-        bins[#bins + 1] = { { -2.6 + i * 0.445 + (i >= 5 and 0.04 or 0), ys[row + 1] + 0.145, -8.55 }, nil, color }
-      end
-    end
-  end
-  out[#out + 1] = rboxes(0.4, 0.26, 0.42, 0.02, 2, mat("#ffffff", 0.55), bins)
   -- the letter rack: an aluminium frame on a base plate
   out[#out + 1] = rbox(4.3, 0.02, 0.36, 0.008, 2, mat("#34363b", 0.45, 1), { 0, 0.01, rack_z })
   local alu, rails, posts = mat("#c9ccd1", 0.32, 1), {}, {}

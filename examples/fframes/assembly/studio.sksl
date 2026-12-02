@@ -1,0 +1,42 @@
+// The white photo studio of UNIT 01 (the original's Environment::Studio), as an
+// equirectangular image for bake{}: a sky to ground gradient and three softboxes, a large key
+// above at the front left, a tall strip on the right and a low wide strip behind. It is drawn
+// relative to its brightest light, the key at 2.5, and in sRGB; the view's
+// environment_intensity puts the 2.5 back.
+uniform float3 iResolution;
+
+const float PEAK = 2.5;
+
+float lin(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 hex(float r, float g, float b) { return float3(lin(r / 255.0), lin(g / 255.0), lin(b / 255.0)); }
+float srgb(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+
+// a softbox `w` x `h` degrees toward `dir` (its width along the horizon), its edges soft
+float3 box(float3 d, float3 dir, float w, float h, float3 color) {
+  dir = normalize(dir);
+  float c = dot(d, dir);
+  if (c <= -0.2) return float3(0.0);
+  float3 u = cross(dir, float3(0.0, 1.0, 0.0));
+  u = length(u) > 1e-6 ? normalize(u) : float3(1.0, 0.0, 0.0);
+  float3 v = cross(u, dir);
+  float2 hs = radians(float2(w, h)) * 0.5;
+  const float soft = 0.015;
+  float a = 1.0 - smoothstep(hs.x - soft * 0.5, hs.x + soft, abs(atan(dot(d, u), c)));
+  float b = 1.0 - smoothstep(hs.y - soft * 0.5, hs.y + soft, abs(atan(dot(d, v), c)));
+  // the soft edge spreads the light: the box keeps its energy
+  return color * a * b * (hs.x * hs.y) / ((hs.x + soft * 0.75) * (hs.y + soft * 0.75));
+}
+
+half4 main(float2 p) {
+  float2 uv = p / iResolution.xy;                 // equirectangular: u around, v down
+  float lon = uv.x * 6.2831853, lat = (0.5 - uv.y) * 3.14159265;
+  float3 d = float3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+  float3 horizon = hex(216.0, 216.0, 212.0);
+  float3 c = d.y >= 0.0 ? mix(horizon, hex(244.0, 244.0, 242.0), smoothstep(0.0, 0.43, d.y))
+                        : mix(horizon, hex(138.0, 138.0, 134.0), smoothstep(0.0, 0.08, -d.y));
+  c += box(d, float3(-0.5, 0.8, 0.6), 60.0, 40.0, float3(2.5));
+  c += box(d, float3(1.0, 0.3, -0.2), 12.0, 70.0, float3(2.0));
+  c += box(d, float3(0.0, 0.2, -1.0), 90.0, 6.0, float3(1.4));
+  c = clamp(c / PEAK, 0.0, 1.0);
+  return half4(half(srgb(c.r)), half(srgb(c.g)), half(srgb(c.b)), 1.0);
+}

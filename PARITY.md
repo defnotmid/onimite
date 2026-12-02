@@ -47,7 +47,7 @@ Every fframes feature and where onimite stands. ✅ done · 🔨 in progress ·
 | feDropShadow, feOffset, feFlood, feComposite, feMerge, feBlend, feColorMatrix, feComponentTransfer, feMorphology, feTurbulence, feDiffuseLighting, feSpecularLighting (distant / point / spot lights), feTile, feDisplacementMap, feConvolveMatrix, feImage, filter regions and subregions | group `filter = { {...}, region = { x, y, w, h, units } }` (userSpaceOnUse / objectBoundingBox, SVG's -10%/120% default); `component_transfer`, `morphology`, `turbulence`, `diffuse_lighting`, `specular_lighting`, `tile`, `displacement_map`, `convolve_matrix`, `image`, `subregion = {x, y, w, h}` | ✅ gaps: feImage of an element (images only), kernelUnitLength ignored (as resvg), convolve kernels up to 36 values |
 | mix-blend-mode | group `blend` | ✅ |
 | `<image href>` (png/jpeg/webp/svg), preserveAspectRatio | `image{ src, x, y, w, h, fit, align }` (png, jpeg, bmp, gif, tga, webp); SVG files with `svg{}` | ✅ |
-| SVG documents: `.svg` assets and inline markup (usvg import) | `svg{ src = "logo.svg" \| markup, x, y, w, h, fit, align, opacity, overrides = { id = { transform, opacity, fill, stroke, visible } } }`: parsed once (media load / per renderer), drawn as vectors (ovg `svg.odin`); `svg_bbox{ src, id }` | ✅ gaps: markers, feImage referencing elements, bicubic image sampling, non-uniform stroke transforms |
+| SVG documents: `.svg` assets and inline markup (usvg import) | `svg{ src = "logo.svg" \| markup, x, y, w, h, fit, align, opacity, overrides = { id = { transform, opacity, fill, stroke, visible } } }`: parsed once (media load / per renderer), drawn as vectors (ovg `svg.odin`); `svg_bbox{ src, id }` | ✅ gaps: feImage referencing elements, bicubic image sampling, non-uniform stroke transforms |
 | `<use>` / defs reuse | Lua functions | ✅ |
 | Static subtree caching (speed) | | ➖ not needed: frames build and draw well within budget (BENCHMARK.md) |
 
@@ -132,14 +132,17 @@ Every fframes feature and where onimite stands. ✅ done · 🔨 in progress ·
 
 ## Examples
 
-All 20 fframes examples are ported, each making the same video, for parity checks and the benchmark
-(BENCHMARK.md), in `examples/fframes/`. Their media, fonts and shaders are
+20 of fframes' 21 examples are ported, each making the same video, for parity checks and the benchmark
+(BENCHMARK.md), in `examples/fframes/`; the 21st, `the-why`, a 98 second film whose footage is
+downloaded with yt-dlp, is not. Their media, fonts and shaders are
 fframes' own and not ours to redistribute, so they are not committed:
 `examples/fframes/fetch.sh` copies them (the list is `assets.tsv`) from the
 fframes checkout pinned in `third_party/fetch.sh`.
 
 | fframes `examples/` | port | |
 | --- | --- | --- |
+| `arm` | `arm` | ✅ |
+| `assembly` | `assembly` | ✅ |
 | `audio-announce` | `audio_announce` | ✅ |
 | `beta` | `beta` | ✅ |
 | `conference-splash-screen` | `conference_splash_screen` | ✅ |
@@ -150,6 +153,7 @@ fframes checkout pinned in `third_party/fetch.sh`.
 | `marketing` | `marketing` | ✅ |
 | `motion-graphics` | `motion_graphics` | ✅ |
 | `neon-triangle` | `neon_triangle` | ✅ |
+| `overdrive` | `overdrive` | ✅ |
 | `pixel-memory` | `pixel_memory` | ✅ |
 | `podcast` | `podcast` | ✅ |
 | `shader-mode` | `shader_mode` | ✅ |

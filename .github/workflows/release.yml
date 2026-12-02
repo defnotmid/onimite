@@ -70,12 +70,12 @@ jobs:
         with:
           repository: defnotmid/ovg
           path: ovg
-          ref: v0.1.33
+          ref: v0.1.35
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ocurves
-          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.5: Odin dev-2026-12, a cell's steps sorted with slice.sort_by; FORMAT 2 grids, which o3d v0.1.14 and ovg v0.1.33 read, one ocurves for both; a hairline through pixel centres covers them in full).
-          ref: v0.1.5
+          # Pinned like ovg and o3d, which keep their paths and shapes in its contour tables (v0.1.6: a cubic's quad count from linalg.length, held at its cap of 64 when the error is past it, inf or NaN; v0.1.5: Odin dev-2026-12, a cell's steps sorted with slice.sort_by; FORMAT 2 grids, which o3d v0.1.15 and ovg v0.1.35 read, one ocurves for both; a hairline through pixel centres covers them in full).
+          ref: v0.1.6
           path: ocurves
       - uses: actions/checkout@v4
         with:
@@ -86,8 +86,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.24: Odin dev-2026-12, under which the x86-64 JIT takes its math helpers' results through memory, as the C ABI now returns an 8-wide vector in two registers on a build without AVX; DXBC removed; every shader compiles once, in oplat's layout, its CPU program's push block packed by fixed_push; o3d v0.1.14 and ovg v0.1.33 pin it).
-          ref: v0.1.24
+          # Pinned like o3d, whose shaders and onimite's it compiles (v0.1.25: oplat's layout is the only one, SDL_GPU's gone with the options that chose it; v0.1.24: Odin dev-2026-12, under which the x86-64 JIT takes its math helpers' results through memory, as the C ABI now returns an 8-wide vector in two registers on a build without AVX; DXBC removed; every shader compiles once, its CPU program's push block packed by fixed_push; o3d v0.1.15 and ovg v0.1.35 pin it).
+          ref: v0.1.25
           path: oksl
       - uses: actions/checkout@v4
         with:
@@ -110,8 +110,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/o3d
-          # Pinned like ottis: o3d is released on its own (v0.1.14: Odin dev-2026-12; 3MF and USDZ read through core:archive/zip and core:encoding/xml, its own XML copy gone; custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute).
-          ref: v0.1.14
+          # Pinned like ottis: o3d is released on its own (v0.1.15: oksl v0.1.25; v0.1.14: Odin dev-2026-12; 3MF and USDZ read through core:archive/zip and core:encoding/xml, its own XML copy gone; custom materials in place of ShaderMaterial, oplat's GPU only; mip chains built in compute).
+          ref: v0.1.15
           path: o3d
       - uses: actions/checkout@v4
         with:

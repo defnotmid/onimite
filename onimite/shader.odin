@@ -234,7 +234,6 @@ shader_library_destroy :: proc(l: ^Shader_Library) {
 // backend draws.
 shader_options :: proc(extra := oksl.Options{}) -> oksl.Options {
 	o := extra
-	o.layout = .Oplat
 	o.no_spirv, o.no_msl = ODIN_OS == .Darwin, ODIN_OS != .Darwin
 	return o
 }

@@ -43,9 +43,9 @@ PAIRS=(
   "fframes_intro|fframes-intro|fframes-intro||examples/fframes/fframes_intro/video.lua|"
   "made_of_motion|made-of-motion|made-of-motion||examples/fframes/made_of_motion/video.lua|"
   "shader_mode|shader-mode|shader-mode||examples/fframes/shader_mode/video.lua|"
-  "svg_in_3d|svg-in-3d-example|svg-in-3d||examples/fframes/svg_in_3d/video.lua|"
-  "lottie_launch|lottie-launch|lottie-launch||examples/fframes/lottie_launch/video.lua|"
   "arm|arm-example|arm||examples/fframes/arm/video.lua|"
+  "assembly|assembly-example|assembly||examples/fframes/assembly/video.lua|"
+  "overdrive|overdrive-example|overdrive||examples/fframes/overdrive/video.lua|"
 )
 
 # Frame specs for the visual comparison, per pair name.
@@ -57,7 +57,7 @@ declare -A VSPECS=(
   [mg_quote]="start,25%,50%,75%,end"
   [shader_mode]="start,25%,50%,75%,end,Glass@1,Tunnel@4,ShaderLibrary@30,Flow@28,ShaderModeZoom@23,Eclipse@100"
 )
-for p in conference low_poly_art beta marketing podcast tiktok teej_podcast audio_announce pixel_memory shaders neon_triangle fframes_intro made_of_motion svg_in_3d lottie_launch arm; do
+for p in conference low_poly_art beta marketing podcast tiktok teej_podcast audio_announce pixel_memory shaders neon_triangle fframes_intro made_of_motion arm assembly overdrive; do
   VSPECS[$p]="start,25%,50%,75%,end"
 done
 

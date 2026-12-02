@@ -91,7 +91,7 @@ gpu_nv12_init :: proc(g: ^GPU_NV12, device: ^gpu.Device, width, height: int) -> 
 	g.y_stride = (width + 7) &~ 7
 	g.size = g.y_stride * height * 3 / 2
 
-	m, errors, compiled := oksl.compile(RGBA_TO_NV12_COMP, {profile = .Glsl, stage = .Compute, layout = .Oplat, no_cpu = true, no_spirv = ODIN_OS == .Darwin, no_msl = ODIN_OS != .Darwin})
+	m, errors, compiled := oksl.compile(RGBA_TO_NV12_COMP, {profile = .Glsl, stage = .Compute, no_cpu = true, no_spirv = ODIN_OS == .Darwin, no_msl = ODIN_OS != .Darwin})
 	defer oksl.destroy(m)
 	// The shader is fixed, so failing to compile it is a bug in it or in oksl.
 	assert(compiled, oksl.format_errors(errors, context.temp_allocator))

@@ -349,7 +349,6 @@ test_shader_gpu_code :: proc(t: ^testing.T) {
 	testing.expect(t, lib.ok[prog])
 	// One module: the CPU program and this OS's GPU code, in oplat's layout.
 	m := lib.graphs[prog].passes[0].module
-	testing.expect_value(t, m.layout, oksl.Layout.Oplat)
 	when ODIN_OS == .Darwin {
 		testing.expect(t, len(m.msl) > 0)
 		testing.expect_value(t, len(m.spirv), 0)
