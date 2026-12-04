@@ -21,6 +21,7 @@ Error :: enum u8 {
 	Voice_Fetch,
 	Voice_Load,
 	Synthesize,
+	Stopped,
 	// The store: no user data folder, or `path` could not be written.
 	No_Store_Dir,
 	Store_Create,
@@ -45,6 +46,7 @@ ERROR_TEXT := [Error]string {
 	.Voice_Fetch   = "fetching voice {path}: {detail}",
 	.Voice_Load    = "loading voice {path}: {detail}",
 	.Synthesize    = "{detail}",
+	.Stopped       = "cancelled",
 	.No_Store_Dir  = "no user data directory",
 	.Store_Create  = "creating {path}: {os}",
 	.Store_Write   = "writing {path}: {os}",

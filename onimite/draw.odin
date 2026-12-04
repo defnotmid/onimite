@@ -3,10 +3,7 @@ package onimite
 import "core:math"
 import "core:mem/virtual"
 import "core:sync"
-import "core:thread"
 import "deps:o3d"
-import common "deps:oicut/common"
-import "deps:oksl"
 import vg "deps:ovg"
 import vggpu "deps:ovg/gpu"
 import vglottie "deps:ovg/lottie"
@@ -14,7 +11,7 @@ import vgsvg "deps:ovg/svg"
 
 // A canvas image showing a decode of a media image (`Media_Image.key`).
 Canvas_Image :: struct {
-	id:  vg.Image_Id,
+	id:  vg.Image,
 	key: u64,
 }
 
@@ -38,20 +35,24 @@ Renderer :: struct {
 	is_software: bool,
 	// True when frames are recorded for a `Frame_Player` (record.odin).
 	recording: bool,
+	hub:       ^Image_Hub,
+	maker:     vg.Image_Maker,
+	maker_ready: bool,
 	// Recording: the records play on a GPU backend (clip frames convert
 	// there, video_yuv.odin). Set by the owner after `renderer_init`.
 	plays_on_gpu: bool,
-	// Borrowed task pool for fork-join work inside a frame (shader bands,
-	// and the software backend's through `work`); nil works serially.
-	pool:      ^thread.Pool,
-	// `pool` as oicut's Work_Pool, which the software backend takes
-	// (software_pool).
-	work:      Pool_Work,
-	// What the CPU draws this renderer's frames with (renderer_cpu): its
-	// own, on `pool`, unless the owner points `cpu` at the one of the player
-	// that draws them (a recording renderer's frames played on the CPU).
-	cpu:       ^Cpu_Drawing,
-	own_cpu:   Cpu_Drawing,
+	// The lanes a software draw of this renderer's own runs on (its bands,
+	// the shaders' shading, 3D, motion blur): renderer_set_lanes. Unset, it
+	// draws on the caller alone.
+	team:      Lane_Team,
+	// A direct renderer's frames as drawn (flush_frame): the main one and
+	// its content frames, and the CPU's 3D renderer.
+	main_frame:     vg.Frame,
+	content_frames: [dynamic]vg.Frame,
+	software3d:     o3d.Software,
+	// The ovg frame being recorded: 0, the main one; k, content frame k
+	// (view3d_record_contents).
+	level:     int,
 	arena:     virtual.Arena,
 	// The frame's motion when built with `build_motion`, and what blurs a
 	// frame drawn on the CPU by it (motion.odin).
@@ -106,6 +107,9 @@ Renderer :: struct {
 	video_images: Video_Images,
 	// Recording: clip frames to upload when the frame is played.
 	video_uploads: [dynamic]Video_Upload,
+	// Recording: images let go of while recording the frame, which frames
+	// recorded before it and not played yet may still draw (record.odin).
+	retired:       Retired_Images,
 	// Shader programs and outputs (shader.odin).
 	shader_state: Shader_State,
 	// 3D layers (view3d.odin), and the GPU they render on: nil for the
@@ -131,10 +135,11 @@ Renderer :: struct {
 // when `backend` is nil, or, given `target` (the `Frame_Player`'s
 // vg.renderer_target, taken on its thread), one that records frames on any
 // thread for that player to draw (record.odin).
-renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1, backend: Maybe(vg.Backend) = nil, target: Maybe(vg.Target) = nil) -> Error {
+renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1, backend: Maybe(vg.Backend) = nil, target: Maybe(vg.Target) = nil, hub: ^Image_Hub = nil) -> Error {
 	r.video = video
 	r.media = media
 	r.scale = scale
+	r.hub = hub
 	// A scaled size rounds to even, as 4:2:0 video needs (`render --draft`
 	// halves 1080x1350 to 540x676); the video's own size is kept as written.
 	r.width, r.height = u32(video.width), u32(video.height)
@@ -168,23 +173,42 @@ renderer_init :: proc(r: ^Renderer, video: ^Video, media: ^Media, scale: f32 = 1
 }
 
 renderer_destroy :: proc(r: ^Renderer) {
-	pool_work_destroy(&r.work)
-	cpu_drawing_destroy(&r.own_cpu)
-	video_images_destroy(&r.video_images, &r.canvas)
-	shader_state_destroy(&r.shader_state, &r.canvas)
-	view3d_state_destroy(&r.view3d)
-	for &sr in r.svg_renderers {
-		vgsvg.renderer_destroy(&sr, &r.canvas)
+	lane_team_stop(&r.team)
+	vg.frame_destroy(&r.main_frame)
+	for &f in r.content_frames {
+		vg.frame_destroy(&f)
 	}
+	delete(r.content_frames)
+	o3d.software_destroy(&r.software3d)
+	video_images_destroy(&r.video_images, r)
+	shader_state_destroy(&r.shader_state, r)
+	view3d_state_destroy(&r.view3d)
+	vgr_lock(r)
+	for &sr in r.svg_renderers {
+		vgsvg.renderer_destroy(&sr, vgr_of(r))
+	}
+	for &lr in r.lottie_renderers {
+		vglottie.renderer_destroy(&lr, vgr_of(r))
+	}
+	if !r.recording {
+		for _, e in r.images {
+			vg.image_destroy(&r.vgr, e.id)
+		}
+	}
+	// No frame of this renderer plays after it is destroyed.
+	retired_images_destroy(vgr_of(r), &r.retired)
+	vgr_unlock(r)
+	delete(r.retired.images)
 	delete(r.svg_assets)
 	delete(r.svg_renderers)
 	delete(r.svg_overrides)
 	delete(r.lottie_overrides)
-	for &lr in r.lottie_renderers {
-		vglottie.renderer_destroy(&lr, &r.canvas)
-	}
 	delete(r.lottie_docs)
 	delete(r.lottie_renderers)
+	if r.maker_ready {
+		vg.image_maker_destroy(&r.maker)
+		r.maker_ready = false
+	}
 	// The canvas, then what drew it, then its backend.
 	vg.canvas_destroy(&r.canvas)
 	if !r.recording {
@@ -241,11 +265,13 @@ render_frame :: proc(r: ^Renderer, index: int, output: vg.Render_Output = 0, rea
 	build_frame_shown(r, index)
 	feedback_catch_up(r, index)
 	draw_frame(r)
-	r.software.pool = software_pool(r)
 	flush_frame(r, output)
 	if r.is_software {
 		if r.shutter > 0 {
-			frame_blur_software(&r.blur, &r.software, r.pool)
+			lane_team_run(&r.team, proc(data: rawptr) {
+				r := (^Renderer)(data)
+				frame_blur_software(&r.blur, &r.software)
+			}, r)
 		}
 		return r.software.pixels
 	}
@@ -310,8 +336,9 @@ draw_frame :: proc(r: ^Renderer) {
 	check_frame(r)
 }
 
-// Deletes the canvas images of media images evicted since the last frame
-// (their textures go with them); a later use uploads the new decode.
+// Deletes the device images of media images evicted since the last frame
+// (for a recording renderer, `Image_Hub` destroys the shared textures on the
+// loop thread once frames using them are done).
 @(private = "file")
 drop_evicted_images :: proc(r: ^Renderer) {
 	cache := r.media.cache
@@ -326,17 +353,17 @@ drop_evicted_images :: proc(r: ^Renderer) {
 	}
 	for name, e in r.images {
 		if stale(r, name, e) {
-			vg.delete_image(&r.canvas, e.id)
-			media_key_release(r, e.key)
+			if !r.recording {
+				vg.image_destroy(&r.vgr, e.id)
+			}
 			key, _ := delete_key(&r.images, name)
 			delete(key)
 		}
 	}
 	for name, e in r.shader_state.premultiplied {
 		if stale(r, name, e) {
-			if vg.image_id_valid(e.id) {
-				vg.delete_image(&r.canvas, e.id)
-				media_key_release(r, e.key | 1)
+			if !r.recording && vg.image_valid(e.id) {
+				vg.image_destroy(&r.vgr, e.id)
 			}
 			key, _ := delete_key(&r.shader_state.premultiplied, name)
 			delete(key)
@@ -344,15 +371,88 @@ drop_evicted_images :: proc(r: ^Renderer) {
 	}
 }
 
-// A direct renderer's media image texture under `key` (a decode's, `| 1`
-// for its premultiplied copy) goes once its canvas image is deleted: the
-// frames that drew it are done. A recording renderer's stay until the
-// render loop releases the keys of evicted decodes after the frames using
-// them are played (media_evict's `evicted`).
-media_key_release :: proc(r: ^Renderer, key: u64) {
-	if !r.recording {
-		vg.renderer_release(&r.vgr, key)
+@(private)
+vgr_of :: proc "contextless" (r: ^Renderer) -> ^vg.Renderer {
+	return r.hub.vgr if r.hub != nil else &r.vgr
+}
+
+@(private)
+vgr_lock :: proc(r: ^Renderer) {
+	if r.hub != nil {
+		sync.mutex_lock(&r.hub.mutex)
 	}
+}
+
+@(private)
+vgr_unlock :: proc(r: ^Renderer) {
+	if r.hub != nil {
+		sync.mutex_unlock(&r.hub.mutex)
+	}
+}
+
+@(private)
+vgr_ensure_maker :: proc(r: ^Renderer) -> vg.Error {
+	if r.maker_ready {
+		return nil
+	}
+	vg.image_maker_init(&r.maker, vgr_of(r)) or_return
+	r.maker_ready = true
+	return nil
+}
+
+@(private)
+vgr_create_target :: proc(r: ^Renderer, w, h: u32, format: vg.Pixel_Format, flags: vg.Image_Flags = {}) -> (vg.Image, vg.Error) {
+	vgr_lock(r)
+	defer vgr_unlock(r)
+	return vg.renderer_create_target(vgr_of(r), w, h, format, flags)
+}
+
+// Destroys image `id`; a recording renderer's once the frame being recorded
+// is drawn, as frames recorded before it may still draw it.
+@(private)
+vgr_destroy_image :: proc(r: ^Renderer, id: vg.Image) {
+	if !vg.image_valid(id) {
+		return
+	}
+	if r.recording {
+		append(&r.retired.images, id)
+		return
+	}
+	vgr_lock(r)
+	defer vgr_unlock(r)
+	vg.image_destroy(vgr_of(r), id)
+}
+
+@(private)
+vgr_make_image :: proc(r: ^Renderer, src: vg.Image_Source, flags: vg.Image_Flags = {}) -> (id: vg.Image, err: vg.Error) {
+	if !r.recording {
+		return vg.renderer_make_image(&r.vgr, src, flags)
+	}
+	vgr_ensure_maker(r) or_return
+	return vg.make_image(&r.maker, src, flags)
+}
+
+@(private)
+vgr_publish_shared :: proc(r: ^Renderer, key: u64, src: vg.Image_Source, flags: vg.Image_Flags = {}) -> (id: vg.Image, err: vg.Error) {
+	if r.hub == nil {
+		return vg.renderer_make_image(&r.vgr, src, flags)
+	}
+	vgr_lock(r)
+	if existing, found := r.hub.media[key]; found {
+		vgr_unlock(r)
+		return existing, nil
+	}
+	vgr_unlock(r)
+	vgr_ensure_maker(r) or_return
+	dev := vg.make_image(&r.maker, src, flags) or_return
+	vgr_lock(r)
+	defer vgr_unlock(r)
+	if existing, found := r.hub.media[key]; found {
+		vg.image_destroy(r.hub.vgr, dev)
+		return existing, nil
+	}
+	r.hub.media[key] = dev
+	return dev, nil
 }
 
 // Draws the tree built for the current frame onto the canvas (whose
@@ -388,18 +488,60 @@ render_node :: proc(r: ^Renderer, i: i32, box: vg.Rect, pw, ph: u32) -> []u8 {
 	return r.readback.pixels
 }
 
-// Draws a direct renderer's canvas with its vg.Renderer into `output` and
-// reports what that renderer couldn't make for it: a canvas learns of a
-// failed image or program only when its work is applied.
+// Draws a software renderer's own frames on `lanes` lanes, kept until it is
+// destroyed (a GPU one draws on the caller's thread). Call once its backend
+// is set.
+renderer_set_lanes :: proc(r: ^Renderer, lanes: int) {
+	lane_team_stop(&r.team)
+	lane_team_start(&r.team, lanes if r.is_software && !r.recording else 1)
+}
+
+// Draws what a direct renderer's canvas recorded into `output` with its
+// vg.Renderer: the main frame, taken, and the content frames its 3D layers
+// sample, recorded now, played with the layers between them (play_passes),
+// and reports what the renderer couldn't make for it: a canvas learns of a
+// failed image or program only when its work is applied. A software draw
+// runs on the renderer's lanes, a GPU one here.
 @(private)
-canvas_flush :: proc(r: ^Renderer, output: vg.Render_Output = 0) {
+flush_frame :: proc(r: ^Renderer, output: vg.Render_Output = 0) {
+	vg.canvas_take(&r.canvas, &r.main_frame)
+	count := record_content_frames(r, &r.content_frames, r.main_frame.width, r.main_frame.height)
+	jobs := r.view3d.jobs.list[:r.view3d.jobs.count]
 	failures: [dynamic]vg.Render_Failure
 	failures.allocator = context.temp_allocator
-	if vg.renderer_flush(&r.vgr, &r.canvas, output, &failures) != nil {
+	if err := passes_apply(&r.vgr, &r.main_frame, r.content_frames[:count], &failures); err != nil {
 		for f in failures {
 			report(&r.ctx, .Error, render_failure_diagnostic(f, render_failure_name(r, f)))
 		}
 	}
+	locked := false
+	if r.gpu3d != nil {
+		passes_in_flight(&r.vgr, count)
+	}
+	if len(jobs) > 0 && r.gpu3d != nil {
+		err: o3d.Error
+		err, locked = view3d_gpu_prepare(r.gpu3d, &r.media.view3d, jobs)
+		if err != nil {
+			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
+		}
+	}
+	Flush :: struct {
+		r:      ^Renderer,
+		ps:     Passes,
+		output: vg.Render_Output,
+	}
+	fl := Flush{r, {&r.main_frame, r.content_frames[:count], jobs, nil}, output}
+	lane_team_run(&r.team, proc(data: rawptr) {
+		fl := (^Flush)(data)
+		r := fl.r
+		_ = play_passes(&r.vgr, nil, r.gpu3d, &r.software3d if r.is_software else nil, fl.ps, fl.output)
+	}, rawptr(&fl))
+	if locked {
+		if err := view3d_gpu_done(&r.media.view3d, jobs); err != nil {
+			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
+		}
+	}
+	r.view3d.jobs.count = 0
 }
 
 // What a failed creation reports: a shader that won't load, or an image
@@ -409,8 +551,8 @@ render_failure_diagnostic :: proc(f: vg.Render_Failure, name: string) -> Diagnos
 	return {code = code, name = name, gpu = f.error}
 }
 
-// The shader label or media image name a failed creation was made for, as
-// renderer `r` made it ("" when it is neither: a layer, a clip frame).
+// The shader label a failed program creation was made for, as
+// renderer `r` made it ("" when unknown).
 render_failure_name :: proc(r: ^Renderer, f: vg.Render_Failure) -> string {
 	if vg.program_id_valid(f.program) {
 		for passes, i in r.shader_state.programs {
@@ -420,48 +562,8 @@ render_failure_name :: proc(r: ^Renderer, f: vg.Render_Failure) -> string {
 				}
 			}
 		}
-		return ""
-	}
-	for name, e in r.images {
-		if e.id == f.image {
-			return name
-		}
-	}
-	for name, e in r.shader_state.premultiplied {
-		if e.id == f.image {
-			return name
-		}
 	}
 	return ""
-}
-
-// Draws the canvas into `output`, after the frame's 3D renders on the GPU,
-// whose images it shows.
-@(private = "file")
-flush_frame :: proc(r: ^Renderer, output: vg.Render_Output) {
-	jobs := &r.view3d.jobs
-	if jobs.count == 0 {
-		canvas_flush(r, output)
-		return
-	}
-	list := jobs.list[:jobs.count]
-	if r.gpu3d == nil {
-		// the CPU renders them at their rows (`view3d_job_run_software`)
-		canvas_flush(r, output)
-		jobs.count = 0
-		return
-	}
-	err, locked := view3d_gpu_prepare(r.gpu3d, &r.media.view3d, list)
-	if err != nil {
-		report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
-	}
-	canvas_flush(r, output)
-	if locked {
-		if err := view3d_gpu_done(&r.media.view3d, list); err != nil {
-			report(&r.ctx, .Error, {code = .View3d_Render, o3d = err})
-		}
-	}
-	jobs.count = 0
 }
 
 @(private = "file")
@@ -655,7 +757,7 @@ draw_group :: proc(r: ^Renderer, i: i32, g: Group) {
 		if len(g.filter_images) > 0 {
 			// Image primitives: media names to canvas images (missing
 			// ones make transparent black).
-			ids := make([]vg.Image_Id, len(g.filter_images), context.temp_allocator)
+			ids := make([]vg.Image, len(g.filter_images), context.temp_allocator)
 			for name, k in g.filter_images {
 				if id, found := media_image_id(r, name); found {
 					ids[k] = id
@@ -778,10 +880,10 @@ begin_path :: proc(r: ^Renderer) -> ^vg.Path {
 	return &r.path
 }
 
-// The ovg paint for a node paint over a shape with bounds `box`
-// (objectBoundingBox units and pattern tiles need it).
+// The ovg paint for a node paint over a shape with bounds `box` and painted
+// user-space bounds `reach` (objectBoundingBox units and pattern tiles need it).
 @(private = "file")
-to_vg_paint :: proc(r: ^Renderer, p: Paint, opacity: Maybe(f32), box: vg.Rect) -> (out: vg.Paint, ok: bool) {
+to_vg_paint :: proc(r: ^Renderer, p: Paint, opacity: Maybe(f32), box, reach: vg.Rect) -> (out: vg.Paint, ok: bool) {
 	space: Paint_Space
 	switch v in p {
 	case Color:
@@ -797,9 +899,11 @@ to_vg_paint :: proc(r: ^Renderer, p: Paint, opacity: Maybe(f32), box: vg.Rect) -
 		}
 		space = v.space
 	case Pattern:
-		out = pattern_paint(r, v, box) or_return
-		space = v.space
-		space.units = .User // the tile already maps its units
+		out = pattern_paint(r, v, box, reach) or_return
+		if o, has := opacity.?; has {
+			vg.paint_mul_alpha(&out, o)
+		}
+		return out, true
 	case:
 		return {}, false
 	}
@@ -817,10 +921,10 @@ to_vg_paint :: proc(r: ^Renderer, p: Paint, opacity: Maybe(f32), box: vg.Rect) -
 	return out, true
 }
 
-// Renders a pattern's tile (at the current scale, for crisp edges) and
-// returns an image paint repeating it.
+// Renders a pattern's tile (ovg plans the tile size and repeat from the
+// transform and `reach`) and returns an image paint repeating it.
 @(private = "file")
-pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bool) {
+pattern_paint :: proc(r: ^Renderer, pat: Pattern, box, reach: vg.Rect) -> (vg.Paint, bool) {
 	x, y, w, h := pat.x, pat.y, pat.w, pat.h
 	if pat.units == .Bounding_Box {
 		x, y, w, h = box.x + x * box.w, box.y + y * box.h, w * box.w, h * box.h
@@ -829,10 +933,12 @@ pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bo
 		return {}, false
 	}
 	c := &r.canvas
-	s := vg.transform_average_scale(vg.current_transform(c))
-	pw := max(u32(math.ceil(w * s)), 1)
-	ph := max(u32(math.ceil(h * s)), 1)
-	tile := vg.layer_pattern_begin(c, pw, ph)
+	pt := pat.transform.? or_else vg.TRANSFORM_IDENTITY
+	cell_to_user := vg.transform_multiply(vg.transform_translation(x, y), pt)
+	p, ok := vg.pattern_begin(c, cell_to_user, {w, h}, {0, 0, w, h}, reach)
+	if !ok {
+		return {}, false
+	}
 	r.clip_depth += 1
 	defer r.clip_depth -= 1
 	r.offscreen += 1
@@ -843,10 +949,6 @@ pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bo
 		r.crisp_depth = crisp
 		r.feather = feather
 	}
-	vg.save(c)
-	vg.reset_transform(c)
-	vg.reset_scissor(c)
-	vg.scale(c, f32(pw) / w, f32(ph) / h)
 	// The shape or text being painted owns `r.path` and `r.text`: draw the
 	// tile with others (a text in the tile lays out in its own).
 	for len(r.saved) <= r.pattern_depth {
@@ -854,12 +956,12 @@ pattern_paint :: proc(r: ^Renderer, pat: Pattern, box: vg.Rect) -> (vg.Paint, bo
 	}
 	pattern_swap(r)
 	r.pattern_depth += 1
-	draw_children(r, pat.content)
+	for vg.pattern_next(&p) {
+		draw_children(r, pat.content)
+	}
 	r.pattern_depth -= 1
 	pattern_swap(r)
-	vg.restore(c)
-	vg.layer_pattern_end(c)
-	return vg.paint_image(tile, x, y, w, h, 0), true
+	return vg.pattern_end(&p), true
 }
 
 Pattern_Saved :: struct {
@@ -880,7 +982,29 @@ pattern_swap :: proc(r: ^Renderer) {
 // pooled `pw x ph` image of `format` and returns it (a shader's group
 // child; a view3d panel or label, in half floats).
 @(private)
-draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format := vg.Pixel_Format.RGBA8) -> vg.Image_Id {
+draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format := vg.Pixel_Format.RGBA8) -> vg.Image {
+	img := vg.layer_image_begin(&r.canvas, pw, ph, format)
+	draw_content_nodes(r, content, w, h, pw, ph, format)
+	vg.layer_image_end(&r.canvas)
+	return img
+}
+
+// Draws the nodes under `content` (`w x h` units) into image `img`, a
+// target kept across frames, cleared first (a 3D layer's label or panel,
+// in its content frame).
+@(private)
+draw_content_into :: proc(r: ^Renderer, content: i32, w, h: f32, img: vg.Image) {
+	c := &r.canvas
+	vg.set_render_target(c, img)
+	vg.clear_rect(c, 0, 0, img.info.width, img.info.height, TRANSPARENT)
+	draw_content_nodes(r, content, w, h, img.info.width, img.info.height, img.info.format)
+	vg.set_render_target(c, nil)
+}
+
+// The nodes under `content` drawn into the `pw x ph` image of `format` the
+// canvas targets now.
+@(private = "file")
+draw_content_nodes :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format: vg.Pixel_Format) {
 	c := &r.canvas
 	// The content is clipped to its own image, not the frame: text in it is
 	// not checked against the frame's edges.
@@ -888,7 +1012,6 @@ draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format 
 	defer r.clip_depth -= 1
 	r.offscreen += 1
 	defer r.offscreen -= 1
-	img := vg.layer_image_begin(c, pw, ph, format)
 	outer_format := r.content_format
 	r.content_format = format
 	defer r.content_format = outer_format
@@ -902,8 +1025,6 @@ draw_content :: proc(r: ^Renderer, content: i32, w, h: f32, pw, ph: u32, format 
 	draw_children(r, content)
 	r.crisp_depth = crisp
 	vg.restore(c)
-	vg.layer_image_end(c)
-	return img
 }
 
 // Fills and strokes the path built in `r.path` with `style`; `shape`, when
@@ -919,7 +1040,7 @@ paint_shape :: proc(r: ^Renderer, style: Shape_Style, rule := vg.Fill_Rule.Non_Z
 		vg.set_global_alpha(c, alpha * o)
 	}
 	defer vg.set_global_alpha(c, alpha)
-	if p, ok := to_vg_paint(r, style.fill, style.fill_opacity, box); ok {
+	if p, ok := to_vg_paint(r, style.fill, style.fill_opacity, box, box); ok {
 		p.fill_rule = rule
 		p.anti_alias = anti_alias
 		p.feather = r.feather
@@ -930,16 +1051,21 @@ paint_shape :: proc(r: ^Renderer, style: Shape_Style, rule := vg.Fill_Rule.Non_Z
 		}
 	}
 	stroke := style.stroke
-	if p, ok := to_vg_paint(r, stroke.paint, stroke.opacity, box); ok && stroke.width > 0 {
-		p.anti_alias = anti_alias
-		p.stroke.line_width = stroke.width
-		p.stroke.line_join = stroke.join
-		p.stroke.miter_limit = stroke.miter_limit if stroke.miter_limit > 0 else 4
-		vg.paint_set_line_cap(&p, stroke.cap)
-		p.stroke.dash = stroke.dash
-		p.stroke.dash_offset = stroke.dash_offset
-		p.stroke.path_length = stroke.path_length
-		vg.stroke_path(c, &r.path, p)
+	if stroke.width > 0 {
+		miter := stroke.miter_limit if stroke.miter_limit > 0 else 4
+		pad := vg.stroke_bounds_pad(stroke.width, miter, stroke.join)
+		sreach := vg.Rect{box.x - pad, box.y - pad, box.w + 2 * pad, box.h + 2 * pad}
+		if p, ok := to_vg_paint(r, stroke.paint, stroke.opacity, box, sreach); ok {
+			p.anti_alias = anti_alias
+			p.stroke.line_width = stroke.width
+			p.stroke.line_join = stroke.join
+			p.stroke.miter_limit = miter
+			vg.paint_set_line_cap(&p, stroke.cap)
+			p.stroke.dash = stroke.dash
+			p.stroke.dash_offset = stroke.dash_offset
+			p.stroke.path_length = stroke.path_length
+			vg.stroke_path(c, &r.path, p)
+		}
 	}
 }
 
@@ -1015,14 +1141,19 @@ draw_text :: proc(r: ^Renderer, t: Text, i: i32) {
 			if span.fill_opacity != nil {fill_opacity = span.fill_opacity}
 		}
 		box := vg.Rect{l.min.x, l.min.y, l.max.x - l.min.x, l.max.y - l.min.y}
-		if p, ok := to_vg_paint(r, fill, fill_opacity, box); ok {
+		if p, ok := to_vg_paint(r, fill, fill_opacity, box, box); ok {
 			vg.fill_glyph_outlines(c, font, glyphs, run.em, p, &r.path)
 		}
-		if p, ok := to_vg_paint(r, t.stroke.paint, t.stroke.opacity, box); ok && t.stroke.width > 0 {
-			p.stroke.line_width = t.stroke.width
-			p.stroke.line_join = t.stroke.join
-			p.stroke.miter_limit = t.stroke.miter_limit if t.stroke.miter_limit > 0 else 4
-			vg.stroke_glyph_outlines(c, font, glyphs, run.em, p, &r.path)
+		if t.stroke.width > 0 {
+			miter := t.stroke.miter_limit if t.stroke.miter_limit > 0 else 4
+			pad := vg.stroke_bounds_pad(t.stroke.width, miter, t.stroke.join)
+			sreach := vg.Rect{box.x - pad, box.y - pad, box.w + 2 * pad, box.h + 2 * pad}
+			if p, ok := to_vg_paint(r, t.stroke.paint, t.stroke.opacity, box, sreach); ok {
+				p.stroke.line_width = t.stroke.width
+				p.stroke.line_join = t.stroke.join
+				p.stroke.miter_limit = miter
+				vg.stroke_glyph_outlines(c, font, glyphs, run.em, p, &r.path)
+			}
 		}
 	}
 }
@@ -1117,7 +1248,7 @@ draw_image :: proc(r: ^Renderer, n: Image) {
 	if !ok {
 		return
 	}
-	info, _ := vg.image_info(&r.canvas, id)
+	info, _ := vg.image_info(id)
 	box, pic := fit_box(n.x, n.y, n.w, n.h, f32(info.width), f32(info.height), n.fit, n.align)
 	p := vg.paint_image(id, pic.x, pic.y, pic.w, pic.h, 0, n.opacity.? or_else 1)
 	// Contain draws the picture; cover is clipped to the box.
@@ -1290,51 +1421,4 @@ rect_transform :: proc "contextless" (r: vg.Rect, t: vg.Transform2D) -> vg.Rect 
 		hi = {max(hi.x, q.x), max(hi.y, q.y)}
 	}
 	return {lo.x, lo.y, hi.x - lo.x, hi.y - lo.y}
-}
-
-// The software backend's bands on the renderer's pool, through oicut's
-// Work_Pool (made the first time, again if the owner changed the pool);
-// nil when it has none.
-@(private)
-software_pool :: proc(r: ^Renderer) -> ^common.Work_Pool {
-	if r.pool == nil {
-		return nil
-	}
-	if r.work.pool != r.pool {
-		pool_work_destroy(&r.work)
-		pool_work_init(&r.work, r.pool)
-	}
-	return &r.work.work_pool
-}
-
-// What the CPU draws a renderer's frames with, owned by what draws them:
-// the task pool (borrowed), the float rows the shader interpreter shades
-// half-float targets through and its working memory by band worker, and
-// the 3D software renderer, each grown once and kept. Used by one drawing
-// thread at a time.
-Cpu_Drawing :: struct {
-	pool:     ^thread.Pool,
-	scratch:  [dynamic][4]f32,
-	runs:     [dynamic]oksl.Scratch,
-	software: o3d.Software,
-}
-
-cpu_drawing_destroy :: proc(d: ^Cpu_Drawing) {
-	delete(d.scratch)
-	for &r in d.runs {
-		oksl.scratch_destroy(&r)
-	}
-	delete(d.runs)
-	o3d.software_destroy(&d.software)
-	d^ = {}
-}
-
-// The renderer's Cpu_Drawing: the owner's, else its own on its pool.
-@(private)
-renderer_cpu :: proc(r: ^Renderer) -> ^Cpu_Drawing {
-	if r.cpu != nil {
-		return r.cpu
-	}
-	r.own_cpu.pool = r.pool
-	return &r.own_cpu
 }

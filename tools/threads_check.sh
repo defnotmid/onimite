@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Renders examples with the task pool and with --threads 1 and compares the
+# Renders examples with the app's threads and lanes and with --threads 1 and compares the
 # decoded frames (ffmpeg framemd5) and sound (md5 of the decoded samples):
 # the output must not depend on the thread count. Every render runs under `timeout` (a hang is a failure).
 #

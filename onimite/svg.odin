@@ -232,7 +232,9 @@ svg_renderer_of :: proc(r: ^Renderer, a: ^Svg_Asset) -> ^vgsvg.Renderer {
 	append(&r.svg_assets, a)
 	append(&r.svg_renderers, vgsvg.Renderer{})
 	sr := &r.svg_renderers[len(r.svg_renderers) - 1]
-	vgsvg.renderer_bind(sr, &r.canvas, &a.doc)
+	vgr_lock(r)
+	vgsvg.renderer_bind(sr, vgr_of(r), &a.doc)
+	vgr_unlock(r)
 	return sr
 }
 

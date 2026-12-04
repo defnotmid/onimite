@@ -10,7 +10,7 @@ import odevice "deps:odawg/device"
 import odsp "deps:odawg/dsp"
 import orender "deps:odawg/render"
 import osong "deps:odawg/song"
-import common "deps:oicut/common"
+import work "deps:oplat/work"
 
 // The mix: every track placed on the video timeline, as one odawg song
 // (odawg's song/mix.odin) that odawg's engine streams: a clip is a Clip node
@@ -421,37 +421,50 @@ mix_stats :: proc(s: orender.Master_Stats) -> Mix_Stats {
 }
 
 // Renders `[from, to)` (mix samples) of the mix into interleaved stereo:
-// odawg's export (the mix as one stream, its nodes on `pool`; nil: the
-// caller's thread alone), each chunk interleaved into `out` as it comes:
-// the same samples on any pool.
-mix_render :: proc(mx: ^Mix, from, to: int, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (out: []f32, stats: Mix_Stats) {
+// odawg's export (the mix as one stream, its nodes on `lanes` lanes; 1:
+// the caller's thread alone), each chunk interleaved into `out` as it
+// comes: the same samples at any lane count.
+mix_render :: proc(mx: ^Mix, from, to: int, lanes := 1, allocator := context.allocator) -> (out: []f32, stats: Mix_Stats) {
 	n := max(to - from, 0)
 	out = make([]f32, n * 2, allocator)
 	if n == 0 {
 		return
 	}
-	got := orender.export_song(&mx.song, {from = obase.Seconds(f64(from) / MIX_RATE), to = obase.Seconds(f64(to) / MIX_RATE), pool = pool, mastering = mx.mastering}, {&out, proc(data: rawptr, at: i64, l, r: []f32, stems: [][2][]f32) {
-		out := (^[]f32)(data)^
-		for i in 0 ..< len(l) {
-			k := 2 * (int(at) + i)
-			if k + 1 < len(out) {
-				out[k], out[k + 1] = l[i], r[i]
+	Run :: struct {
+		song: ^osong.Song,
+		opts: orender.Options,
+		out:  []f32,
+		got:  orender.Master_Stats,
+	}
+	run := Run{&mx.song, {from = obase.Seconds(f64(from) / MIX_RATE), to = obase.Seconds(f64(to) / MIX_RATE), mastering = mx.mastering}, out, {}}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		run := (^Run)(data)
+		got := orender.export_song(run.song, run.opts, {&run.out, proc(data: rawptr, at: i64, l, r: []f32, stems: [][2][]f32) {
+			out := (^[]f32)(data)^
+			for i in 0 ..< len(l) {
+				k := 2 * (int(at) + i)
+				if k + 1 < len(out) {
+					out[k], out[k + 1] = l[i], r[i]
+				}
 			}
+		}})
+		if lane, _ := work.lane_here(); lane == 0 {
+			run.got = got
 		}
-	}})
+	}, &run)
 	if mx.mastering.limit || (mx.mastering.gain.? or_else 1) != 1 {
-		stats = mix_stats(got)
+		stats = mix_stats(run.got)
 	}
 	return
 }
 
 // Mixes `[from, to)` (mix samples) of the placed tracks into interleaved
 // stereo, the whole range at once.
-mix_tracks :: proc(placed: []Placed_Track, from, to: int, opts: Mix_Options = {}, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (out: []f32, stats: Mix_Stats) {
+mix_tracks :: proc(placed: []Placed_Track, from, to: int, opts: Mix_Options = {}, lanes := 1, allocator := context.allocator) -> (out: []f32, stats: Mix_Stats) {
 	mx: Mix
 	mix_init(&mx, placed, opts)
 	defer mix_destroy(&mx)
-	return mix_render(&mx, from, to, pool, allocator)
+	return mix_render(&mx, from, to, lanes, allocator)
 }
 
 // The mix played block by block (the preview's audio feeder): one
@@ -468,7 +481,7 @@ Mix_Stream :: struct {
 
 mix_stream_init :: proc(st: ^Mix_Stream, placed: []Placed_Track, opts: Mix_Options, load := true) {
 	mix_init(&st.mix, placed, opts, load = load, renders = true)
-	st.ready = orender.engine_init(&st.engine, &st.mix.song, nil, st.mix.mastering)
+	st.ready = orender.engine_init(&st.engine, &st.mix.song, st.mix.mastering)
 	st.next = 0
 }
 

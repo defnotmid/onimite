@@ -186,7 +186,7 @@ image :: proc(p: Pen, pic: render.Picture, x, y, w, h: f32) {
 	if pic == {} || size.x == 0 || size.y == 0 || ww <= 0 || wh <= 0 do return
 	lo, hi := picture_rect({f32(size.x), f32(size.y)}, {ww, wh})
 	dx, dy, dw, dh := wx + lo.x, wy + lo.y, hi.x - lo.x, hi.y - lo.y
-	id := render.image_borrow(p.r, p.c, pic)
+	id := render.image_borrow(p.r, pic)
 	vg.path_reset(&p.s.path)
 	vg.path_rect(&p.s.path, dx, dy, dw, dh)
 	vg.fill_path(p.c, &p.s.path, vg.paint_image(id, dx, dy, dw, dh, 0))
@@ -199,7 +199,7 @@ image_src :: proc(p: Pen, pic: render.Picture, src: [4]f32, x, y, w, h: f32) {
 	if pic == {} || w <= 0 || h <= 0 || src[2] <= src[0] || src[3] <= src[1] do return
 	size := pic.size
 	sx, sy := w / (src[2] - src[0]), h / (src[3] - src[1])
-	id := render.image_borrow(p.r, p.c, pic)
+	id := render.image_borrow(p.r, pic)
 	vg.path_reset(&p.s.path)
 	vg.path_rect(&p.s.path, x, y, w, h)
 	vg.fill_path(p.c, &p.s.path, vg.paint_image(id, x - src[0] * sx, y - src[1] * sy, f32(size.x) * sx, f32(size.y) * sy, 0))

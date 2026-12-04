@@ -229,7 +229,7 @@ Preview_State :: struct {
 	watch_edit:         Watch_Edit,
 	waves:              Wave_Table,
 	media:              Media_Table,
-	media_images:       [dynamic]vg.Image_Id, // parallel to media.rows (image thumbnails, the window's canvas's)
+	media_images:       [dynamic]vg.Image, // parallel to media.rows (image thumbnails, the window's canvas's)
 	media_uploaded:     int, // rows whose thumbnail texture exists (a few more per window frame)
 	thumbs:             [dynamic]Preview_Thumb, // sorted by frame
 	thumb_size:         [2]u32,
@@ -524,7 +524,6 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	// CPU, on its own share of the app's pool.
 	gpu: vgg.Gpu_Backend
 	cpu: vg.Software_Backend
-	cpu_work: om.Pool_Work
 	backend: vg.Backend
 	if p.device != nil {
 		if vgg.init(&gpu, p.device) != nil {
@@ -532,23 +531,22 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		}
 		backend = vgg.backend(&gpu)
 	} else {
+		// (the window's own drawing, on its thread alone)
 		vg.software_backend_init(&cpu)
-		om.pool_work_init(&cpu_work, app.pool)
-		cpu.pool = &cpu_work.work_pool
 		backend = vg.software_backend(&cpu)
 	}
 	defer if p.device != nil {
 		vgg.destroy(&gpu)
 	} else {
 		vg.software_backend_destroy(&cpu)
-		om.pool_work_destroy(&cpu_work)
 	}
 	vg.renderer_init(&wr, backend)
 	defer vg.renderer_destroy(&wr)
+	defer render.pictures_release(&pictures, &wr)
 	canvas: vg.Canvas
 	vg.canvas_init(&canvas, vg.renderer_target(&wr))
 	defer vg.canvas_destroy(&canvas)
-	defer media_images_release(pv, &canvas)
+	defer media_images_release(pv, &wr)
 
 	s: ui.State
 	ui.init(&s, &canvas, &p, &font)
@@ -578,7 +576,7 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 	mb.start_loaded = -1
 	audio := new(Audio_Shared)
 	worker := new(Render_Worker)
-	worker^ = {mb = mb, audio = audio, device = p.device, pictures = &pictures, software = app.software || p.device == nil, debug = app.debug, log_clips = app.clip_log, image_budget = app.image_budget, script_path = strings.clone(pv.script_path), script_args = app.script_args, script_props = pv.script_props[:], start_spec = strings.clone(start_spec), media_dir = strings.clone(pv.media_dir), video = &app.video, pool = app.pool, background = app.background}
+	worker^ = {mb = mb, audio = audio, device = p.device, pictures = &pictures, software = app.software || p.device == nil, debug = app.debug, log_clips = app.clip_log, image_budget = app.image_budget, script_path = strings.clone(pv.script_path), script_args = app.script_args, script_props = pv.script_props[:], start_spec = strings.clone(start_spec), media_dir = strings.clone(pv.media_dir), video = &app.video, threads = app.threads}
 	pv.mailbox, pv.worker, pv.audio = mb, worker, audio
 	pv.audio_stream = audio_open(audio)
 	if pv.audio_stream == nil {
@@ -631,9 +629,9 @@ preview_run :: proc(app: ^App_State, capture, drive, start_spec: string) -> Erro
 		dt := clamp(f64(p.frame_time), 0, 0.25)
 
 		preview_playback_advance(app, dt)
-		preview_take_published(app, &canvas, now)
+		preview_take_published(app, &wr, now)
 		// The pictures the worker wrote before it published them.
-		render.pictures_run(&pictures, &wr, &canvas)
+		render.pictures_run(&pictures, &wr)
 		preview_motion_advance(app, p.frame_dt) // the cameras ease as the UI does
 		preview_view_follow(app)
 		preview_layout(app, &p)
@@ -1079,9 +1077,9 @@ preview_state_destroy :: proc(pv: ^Preview_State) {
 }
 
 @(private)
-media_images_release :: proc(pv: ^Preview_State, c: ^vg.Canvas) {
+media_images_release :: proc(pv: ^Preview_State, vgr: ^vg.Renderer) {
 	for img in pv.media_images {
-		if vg.image_id_valid(img) do vg.delete_image(c, img)
+		if vg.image_valid(img) do vg.image_destroy(vgr, img)
 	}
 	clear(&pv.media_images)
 }
@@ -1713,7 +1711,7 @@ preview_switch_script :: proc(app: ^App_State, path: string) {
 		clear(&mb.image_pixels)
 		mb.images_seq += 1
 		sync.mutex_unlock(&mb.mutex)
-		w^ = {mb = mb, audio = w.audio, device = w.device, software = w.software, debug = w.debug, log_clips = w.log_clips, image_budget = w.image_budget, script_path = strings.clone(pv.script_path), script_args = app.script_args, script_props = pv.script_props[:], media_dir = strings.clone(pv.media_dir), video = w.video, pool = w.pool, background = w.background}
+		w^ = {mb = mb, audio = w.audio, device = w.device, software = w.software, debug = w.debug, log_clips = w.log_clips, image_budget = w.image_budget, script_path = strings.clone(pv.script_path), script_args = app.script_args, script_props = pv.script_props[:], media_dir = strings.clone(pv.media_dir), video = w.video, threads = w.threads}
 		worker_start(w)
 	}
 	command_push(&app.commands, .Script_Reload, {flag = true})
@@ -1859,7 +1857,7 @@ preview_view_follow :: proc(app: ^App_State) {
 // timeline, the problems, waveforms, media and thumbnail tables, and the
 // load state.
 @(private)
-preview_take_published :: proc(app: ^App_State, c: ^vg.Canvas, now: f64) {
+preview_take_published :: proc(app: ^App_State, vgr: ^vg.Renderer, now: f64) {
 	pv := &app.preview
 	mb := pv.mailbox
 	timeline_changed, media_changed := false, false
@@ -1959,7 +1957,7 @@ preview_take_published :: proc(app: ^App_State, c: ^vg.Canvas, now: f64) {
 		pv.play_window = playing
 	}
 	if media_changed {
-		media_images_release(pv, c)
+		media_images_release(pv, vgr)
 		resize(&pv.media_images, len(pv.media.rows))
 		slice.zero(pv.media_images[:])
 		pv.media_uploaded = 0
@@ -1971,7 +1969,7 @@ preview_take_published :: proc(app: ^App_State, c: ^vg.Canvas, now: f64) {
 		row := pv.media.rows[pv.media_uploaded]
 		if row.thumb_size.x > 0 {
 			w, h := u32(row.thumb_size.x), u32(row.thumb_size.y)
-			pv.media_images[pv.media_uploaded], _ = vg.create_image(c, vg.image_source_rgba(pv.media.pixels[row.thumb:][:w * h * 4], w, h))
+			pv.media_images[pv.media_uploaded], _ = vg.renderer_make_image(vgr, vg.image_source_rgba(pv.media.pixels[row.thumb:][:w * h * 4], w, h))
 			uploads += 1
 		}
 	}
@@ -2361,7 +2359,7 @@ video_view :: proc(app: ^App_State, s: ^ui.State, dpi: f32, area: Workspace_Rect
 		// (`area` as the layout places its box this frame, on whole pixels)
 		dim := [2]f32{math.floor(area.x + area.width) - math.floor(area.x), math.floor(area.y + area.height) - math.floor(area.y)}
 		lo, hi := picture_rect({f32(pv.video_size.x), f32(pv.video_size.y)}, dim, v.shown)
-		picture_box(s, {pv.renderer, pv.video_picture, {}, lo, hi}, {}, "###video_picture")
+		picture_box(s, {r = pv.renderer, picture = pv.video_picture, lo = lo, hi = hi}, {}, "###video_picture")
 	}
 }
 

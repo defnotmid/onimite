@@ -1,13 +1,10 @@
 package onimite
 
-import "base:runtime"
 import "core:hash"
 import "core:math"
 import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
-import "core:sync"
-import "core:thread"
 import vg "deps:ovg"
 import "deps:oksl"
 
@@ -725,35 +722,33 @@ shader_channel :: proc(ctx: ^Context, f: Frame, label: string, in_: Shader_Input
 
 // Renderer-side shader state: ovg programs per library entry (and pass),
 // pooled output images, premultiplied copies of media images with
-// transparency (children) and multipass feedback buffers. The CPU
-// interpreter shades with the renderer's Cpu_Drawing (renderer_cpu).
+// transparency (children) and multipass feedback buffers. The software
+// backend shades a program's module itself.
 Shader_State :: struct {
 	programs:      [dynamic][oksl.PASS_MAX]vg.Program_Id,
-	cpu:           [dynamic][oksl.PASS_MAX]^Shader_Cpu,
+	// A program whose registration failed (reported once).
+	failed:        [dynamic][oksl.PASS_MAX]bool,
 	// Layers' images (shader outputs, 3D renders; `frame_image`):
 	// parallel arrays, reused across frames.
-	image:         [dynamic]vg.Image_Id,
-	width:         [dynamic]u32,
-	height:        [dynamic]u32,
-	format:        [dynamic]vg.Pixel_Format,
-	used_frame:    [dynamic]int,
-	draw_gen:      int,
+	image:           [dynamic]vg.Image,
+	width:           [dynamic]u32,
+	height:          [dynamic]u32,
+	format:          [dynamic]vg.Pixel_Format,
+	used_frame:      [dynamic]int,
+	// Reusable CPU-uploaded channel images (`.Data` channels) of a direct
+	// renderer; a recording renderer makes one per frame (data_channel_image).
+	data_image:      [dynamic]vg.Image,
+	data_reuse:      [dynamic]vg.Image,
+	data_used_frame: [dynamic]int,
+	draw_gen:        int,
 	// By media image name; an invalid id: opaque, the regular texture serves.
-	premultiplied: map[string]Canvas_Image,
-	feedback:      Feedback,
+	premultiplied:   map[string]Canvas_Image,
+	feedback:        Feedback,
 }
 
-// What the CPU program callback needs.
-Shader_Cpu :: struct {
-	module:   ^oksl.Module,
-	// The ^Renderer whose programs it runs (its Cpu_Drawing shades them),
-	// kept on purpose: a renderer stays where it was initialized, and
-	// renderer_destroy frees its programs before it goes.
-	renderer: rawptr,
-}
-
-shader_state_destroy :: proc(s: ^Shader_State, c: ^vg.Canvas) {
-	feedback_destroy(&s.feedback, c)
+shader_state_destroy :: proc(s: ^Shader_State, r: ^Renderer) {
+	c := &r.canvas
+	feedback_destroy(&s.feedback, r)
 	for ids in s.programs {
 		for id in ids {
 			if vg.program_id_valid(id) {
@@ -761,27 +756,31 @@ shader_state_destroy :: proc(s: ^Shader_State, c: ^vg.Canvas) {
 			}
 		}
 	}
-	for ps in s.cpu {
-		for p in ps {
-			free(p)
-		}
-	}
 	for id in s.image {
-		vg.delete_image(c, id)
+		vgr_destroy_image(r, id)
+	}
+	for id in s.data_image {
+		vgr_destroy_image(r, id)
+	}
+	for dev in s.data_reuse {
+		vgr_destroy_image(r, dev)
 	}
 	for name, e in s.premultiplied {
 		delete(name)
-		if vg.image_id_valid(e.id) {
-			vg.delete_image(c, e.id)
+		if !r.recording && vg.image_valid(e.id) {
+			vgr_destroy_image(r, e.id)
 		}
 	}
 	delete(s.programs)
-	delete(s.cpu)
+	delete(s.failed)
 	delete(s.image)
 	delete(s.width)
 	delete(s.height)
 	delete(s.format)
 	delete(s.used_frame)
+	delete(s.data_image)
+	delete(s.data_reuse)
+	delete(s.data_used_frame)
 	delete(s.premultiplied)
 	s^ = {}
 }
@@ -808,7 +807,7 @@ draw_shader :: proc(r: ^Renderer, n: Shader, sim := false) {
 			return
 		}
 		image = frame_image(r, layer_pixels(n.w, n.h, sx, sy), r.content_format if r.offscreen > 0 else .RGBA8)
-		if !vg.image_id_valid(image) || !shader_run_pass(r, n, g, out, prog, image, outputs, sx, sy) {
+		if !vg.image_valid(image) || !shader_run_pass(r, n, g, out, prog, image, outputs, sx, sy) {
 			return
 		}
 	}
@@ -820,9 +819,9 @@ draw_shader :: proc(r: ^Renderer, n: Shader, sim := false) {
 // unit, or the program's outputs of this frame and the last; false when it
 // fails (reported).
 @(private)
-shader_run_pass :: proc(r: ^Renderer, n: Shader, g: ^oksl.Pass_Graph, pi: int, prog: vg.Program_Id, target: vg.Image_Id, outputs: Feedback_Outputs, sx, sy: f32) -> bool {
+shader_run_pass :: proc(r: ^Renderer, n: Shader, g: ^oksl.Pass_Graph, pi: int, prog: vg.Program_Id, target: vg.Image, outputs: Feedback_Outputs, sx, sy: f32) -> bool {
 	pass := g.passes[pi]
-	channels: [oksl.CHANNEL_COUNT]vg.Image_Id
+	channels: [oksl.CHANNEL_COUNT]vg.Image
 	res: [oksl.CHANNEL_COUNT][3]f32
 	depth: [oksl.CHANNEL_COUNT]Depth_Capture
 	for e in g.edges[pass.edges.start:][:pass.edges.count] {
@@ -872,8 +871,8 @@ shader_run_pass :: proc(r: ^Renderer, n: Shader, g: ^oksl.Pass_Graph, pi: int, p
 // as textureSize and texelFetch see it, except a group's for SkSL (`units`),
 // whose `.eval` takes box-unit coordinates and divides by the resolution.
 @(private)
-shader_channel_image :: proc(r: ^Renderer, ch: Shader_Channel, w, h, sx, sy: f32, units: bool) -> (vg.Image_Id, [3]f32) {
-	id: vg.Image_Id
+shader_channel_image :: proc(r: ^Renderer, ch: Shader_Channel, w, h, sx, sy: f32, units: bool) -> (vg.Image, [3]f32) {
+	id: vg.Image
 	switch ch.kind {
 	case .None:
 	case .Image:
@@ -886,10 +885,7 @@ shader_channel_image :: proc(r: ^Renderer, ch: Shader_Channel, w, h, sx, sy: f32
 		// bound by shader_run_pass from the group channel it reads
 	case .Data:
 		dw, dh := u32(ch.w), u32(ch.h)
-		id = frame_image(r, dw, dh)
-		if vg.image_id_valid(id) {
-			vg.update_image(&r.canvas, id, vg.image_source_rgba(ch.data, dw, dh), 0, 0)
-		}
+		id = data_channel_image(r, vg.image_source_rgba(ch.data, dw, dh))
 	case .Group:
 		cw := ch.w if ch.w > 0 else w
 		chh := ch.h if ch.h > 0 else h
@@ -898,11 +894,62 @@ shader_channel_image :: proc(r: ^Renderer, ch: Shader_Channel, w, h, sx, sy: f32
 		size := [3]f32{cw, chh, 1} if units else {f32(gw), f32(gh), 1}
 		return draw_content(r, ch.content, cw, chh, gw, gh), size
 	}
-	if !vg.image_id_valid(id) {
+	if !vg.image_valid(id) {
 		return {}, {}
 	}
-	info, _ := vg.image_info(&r.canvas, id)
+	info, _ := vg.image_info(id)
 	return id, {f32(info.width), f32(info.height), 1}
+}
+
+@(private = "file")
+data_channel_image :: proc(r: ^Renderer, src: vg.Image_Source) -> vg.Image {
+	s := &r.shader_state
+	if err := vgr_ensure_maker(r); err != nil {
+		report(&r.ctx, .Error, {code = .Shader_Image, gpu = err})
+		return {}
+	}
+	if r.recording {
+		// Frames recorded before this one and not played yet still draw
+		// their data: this frame's is an image of its own, destroyed once
+		// it is drawn.
+		dev, err := vg.make_image(&r.maker, src, {.Premultiplied})
+		if err != nil {
+			report(&r.ctx, .Error, {code = .Shader_Image, gpu = err})
+			return {}
+		}
+		append(&r.retired.images, dev)
+		return dev
+	}
+	slot := -1
+	for k in 0 ..< len(s.data_image) {
+		if s.data_used_frame[k] != s.draw_gen {
+			slot = k
+			break
+		}
+	}
+	if slot < 0 {
+		slot = len(s.data_image)
+		append(&s.data_image, vg.Image{})
+		append(&s.data_reuse, vg.Image{})
+		append(&s.data_used_frame, 0)
+	}
+	s.data_used_frame[slot] = s.draw_gen
+	reuse := s.data_reuse[slot]
+	s.data_reuse[slot] = {}
+	dev, err := vg.make_image(&r.maker, src, {.Premultiplied}, reuse)
+	if err != nil {
+		report(&r.ctx, .Error, {code = .Shader_Image, gpu = err})
+		return {}
+	}
+	// The slot's last image is drawn by a frame already submitted: the next
+	// one's backing.
+	if old := s.data_image[slot]; vg.image_valid(old) {
+		vgr_lock(r)
+		s.data_reuse[slot] = vg.image_reusable(vgr_of(r), old)
+		vgr_unlock(r)
+	}
+	s.data_image[slot] = dev
+	return dev
 }
 
 // The ovg program of library entry `i`'s pass `pass` (module `m`),
@@ -912,17 +959,18 @@ shader_program :: proc(r: ^Renderer, i, pass: int, m: ^oksl.Module) -> (vg.Progr
 	s := &r.shader_state
 	for len(s.programs) <= i {
 		append(&s.programs, [oksl.PASS_MAX]vg.Program_Id{})
-		append(&s.cpu, [oksl.PASS_MAX]^Shader_Cpu{})
+		append(&s.failed, [oksl.PASS_MAX]bool{})
 	}
 	if vg.program_id_valid(s.programs[i][pass]) {
 		return s.programs[i][pass], true
 	}
-	if s.cpu[i][pass] != nil {
-		// Registration failed before (already reported).
+	if s.failed[i][pass] {
+		// (already reported)
 		return {}, false
 	}
-	id, err := shader_register(r, m, &s.cpu[i][pass])
+	id, err := shader_register(r, m)
 	if err != nil {
+		s.failed[i][pass] = true
 		report(&r.ctx, .Error, {code = .Shader_Load, name = r.ctx.shaders.labels[i], gpu = err})
 		return {}, false
 	}
@@ -930,13 +978,10 @@ shader_program :: proc(r: ^Renderer, i, pass: int, m: ^oksl.Module) -> (vg.Progr
 	return id, true
 }
 
-// Registers a shader with the canvas: module `m`'s GPU code and its CPU
-// program; `cpu` gets its CPU callback data.
+// Registers module `m` with the canvas: its GPU code, and the module itself,
+// whose CPU program the software backend runs (`m` outlives the program).
 @(private)
-shader_register :: proc(r: ^Renderer, m: ^oksl.Module, cpu: ^^Shader_Cpu) -> (vg.Program_Id, vg.Error) {
-	s := &r.shader_state
-	cpu^ = new(Shader_Cpu)
-	cpu^^ = {m, rawptr(r)}
+shader_register :: proc(r: ^Renderer, m: ^oksl.Module) -> (vg.Program_Id, vg.Error) {
 	return vg.create_program(
 		&r.canvas,
 		{
@@ -946,8 +991,7 @@ shader_register :: proc(r: ^Renderer, m: ^oksl.Module, cpu: ^^Shader_Cpu) -> (vg
 			msl_entry = oksl.MSL_ENTRY,
 			uniform_size = m.block_size,
 			num_samplers = m.num_samplers,
-			cpu = shader_cpu_run,
-			cpu_user = cpu^,
+			cpu = m,
 		},
 	)
 }
@@ -970,7 +1014,7 @@ layer_pixels :: proc "contextless" (w, h, sx, sy: f32) -> (pw, ph: u32) {
 
 // Fills a layer's box with its image, rendered at the box's pixel size.
 @(private)
-fill_layer :: proc(r: ^Renderer, image: vg.Image_Id, box: vg.Rect, opacity: Maybe(f32)) {
+fill_layer :: proc(r: ^Renderer, image: vg.Image, box: vg.Rect, opacity: Maybe(f32)) {
 	paint := vg.paint_image(image, box.x, box.y, box.w, box.h, 0, opacity.? or_else 1)
 	vg.path_reset(&r.path)
 	vg.path_rect(&r.path, box.x, box.y, box.w, box.h)
@@ -981,7 +1025,7 @@ fill_layer :: proc(r: ^Renderer, image: vg.Image_Id, box: vg.Rect, opacity: Mayb
 // render) not used yet this frame: one of that size, else a free one
 // resized, else a new one.
 @(private)
-frame_image :: proc(r: ^Renderer, w, h: u32, format := vg.Pixel_Format.RGBA8) -> vg.Image_Id {
+frame_image :: proc(r: ^Renderer, w, h: u32, format := vg.Pixel_Format.RGBA8) -> vg.Image {
 	s := &r.shader_state
 	frame_no := s.draw_gen
 	free_slot := -1
@@ -995,14 +1039,19 @@ frame_image :: proc(r: ^Renderer, w, h: u32, format := vg.Pixel_Format.RGBA8) ->
 		}
 		free_slot = k
 	}
+	flags: vg.Image_Flags = {.Premultiplied} if format == .RGBA8 else {}
 	if free_slot >= 0 {
-		if vg.realloc_image(&r.canvas, s.image[free_slot], w, h, format, {.Premultiplied} if format == .RGBA8 else {}) != nil {
+		vgr_destroy_image(r, s.image[free_slot])
+		id, err := vgr_create_target(r, w, h, format, flags)
+		if err != nil {
+			s.image[free_slot], s.width[free_slot], s.height[free_slot], s.used_frame[free_slot] = {}, 0, 0, 0
+			report(&r.ctx, .Error, {code = .Shader_Image, gpu = err})
 			return {}
 		}
-		s.width[free_slot], s.height[free_slot], s.format[free_slot], s.used_frame[free_slot] = w, h, format, frame_no
-		return s.image[free_slot]
+		s.image[free_slot], s.width[free_slot], s.height[free_slot], s.format[free_slot], s.used_frame[free_slot] = id, w, h, format, frame_no
+		return id
 	}
-	id, err := vg.create_image_empty(&r.canvas, w, h, format, {.Premultiplied} if format == .RGBA8 else {})
+	id, err := vgr_create_target(r, w, h, format, flags)
 	if err != nil {
 		report(&r.ctx, .Error, {code = .Shader_Image, gpu = err})
 		return {}
@@ -1017,7 +1066,7 @@ frame_image :: proc(r: ^Renderer, w, h: u32, format := vg.Pixel_Format.RGBA8) ->
 
 // The canvas image of media image `name` (uploaded on first use, and again
 // after the pixels were evicted and decoded anew).
-media_image_id :: proc(r: ^Renderer, name: string) -> (vg.Image_Id, bool) {
+media_image_id :: proc(r: ^Renderer, name: string) -> (vg.Image, bool) {
 	img, ok := media_image(r.media, name, r.ctx.frame.index)
 	if !ok {
 		return {}, false
@@ -1026,13 +1075,13 @@ media_image_id :: proc(r: ^Renderer, name: string) -> (vg.Image_Id, bool) {
 	if found && e.key == img.key {
 		return e.id, true
 	}
-	// One texture per decode, keyed in the vg.Renderer that draws it, for
-	// every canvas of it; the pixels stay while frames using them are in
-	// flight.
-	id, err := vg.create_image_shared(&r.canvas, vg.image_source_rgba(img.pixels, u32(img.width), u32(img.height)), img.key, stable = true)
+	// One texture per decode, shared by key in `Image_Hub` for recording
+	// renderers; direct renderers own theirs.
+	id, err := vgr_publish_shared(r, img.key, vg.image_source_rgba(img.pixels, u32(img.width), u32(img.height)))
 	if found {
-		vg.delete_image(&r.canvas, e.id)
-		media_key_release(r, e.key)
+		if !r.recording {
+			vgr_destroy_image(r, e.id)
+		}
 		e^ = {}
 	}
 	if err != nil {
@@ -1052,7 +1101,7 @@ media_image_id :: proc(r: ^Renderer, name: string) -> (vg.Image_Id, bool) {
 // transparency gets a premultiplied copy (made once per decode, shared by
 // every renderer); an opaque one uses its regular texture.
 @(private = "file")
-shader_child_image :: proc(r: ^Renderer, name: string) -> vg.Image_Id {
+shader_child_image :: proc(r: ^Renderer, name: string) -> vg.Image {
 	s := &r.shader_state
 	img, ok := media_image(r.media, name, r.ctx.frame.index)
 	if !ok {
@@ -1060,27 +1109,26 @@ shader_child_image :: proc(r: ^Renderer, name: string) -> vg.Image_Id {
 	}
 	e, found := &s.premultiplied[name]
 	if found && e.key == img.key {
-		if vg.image_id_valid(e.id) {
+		if vg.image_valid(e.id) {
 			return e.id
 		}
 		regular, _ := media_image_id(r, name)
 		return regular
 	}
-	// Shared by all renderers and kept with the pixels: borrowed, not copied.
+	// Shared by all renderers and kept with the pixels: uploaded once per decode.
 	pm := media_premultiplied(r.media, name, r.ctx.frame.index)
-	id: vg.Image_Id
+	id: vg.Image
 	if pm != nil {
 		err: vg.Error
-		id, err = vg.create_image_shared(&r.canvas, vg.image_source_rgba(pm, u32(img.width), u32(img.height)), img.key | 1, stable = true, flags = {.Premultiplied})
+		id, err = vgr_publish_shared(r, img.key | 1, vg.image_source_rgba(pm, u32(img.width), u32(img.height)), {.Premultiplied})
 		if err != nil {
 			report(&r.ctx, .Error, {code = .Image_Upload, name = name, gpu = err})
 			return {}
 		}
 	}
 	if found {
-		if vg.image_id_valid(e.id) {
-			vg.delete_image(&r.canvas, e.id)
-			media_key_release(r, e.key | 1)
+		if !r.recording && vg.image_valid(e.id) {
+			vgr_destroy_image(r, e.id)
 		}
 		e^ = {id, img.key}
 	} else {
@@ -1091,99 +1139,4 @@ shader_child_image :: proc(r: ^Renderer, name: string) -> vg.Image_Id {
 	}
 	regular, _ := media_image_id(r, name)
 	return regular
-}
-
-// ---- CPU interpreter ----------------------------------------------------------------
-
-// Rows per band: oksl shades 8x8 batches of 2x2 quads laid out from a run's
-// origin, so a band starting on an even row pairs its quads (and their
-// derivatives) as the whole layer's run does.
-@(private = "file")
-BAND_ROWS :: 16
-
-@(private = "file")
-Shader_Band :: struct {
-	module:   ^oksl.Module,
-	uniforms: []u8,
-	width:    int,
-	height:   int,
-	out:      []u8,
-	stride:   int,
-	// RGBA16F targets: shaded as floats into `scratch`, then stored.
-	format:   vg.Pixel_Format,
-	scratch:  [][4]f32,
-	sampler:  vg.Program_Sampler,
-	// Working memory by worker (pool task index).
-	runs:     []oksl.Scratch,
-	// Next band to shade (rows next * BAND_ROWS ..), shared by workers.
-	next:     ^int,
-}
-
-// oksl's CPU program over the whole image: pool tasks (and this thread)
-// take row bands until none are left.
-@(private = "file")
-shader_cpu_run :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: vg.Pixel_Format, sampler: vg.Program_Sampler) {
-	sc := (^Shader_Cpu)(user)
-	s := renderer_cpu((^Renderer)(sc.renderer))
-	next := 0
-	band := Shader_Band{sc.module, uniforms, width, height, out, stride, format, nil, sampler, nil, &next}
-	if format == .RGBA16F {
-		// Grown once and kept: no allocation per frame.
-		if len(s.scratch) < width * height {
-			resize(&s.scratch, width * height)
-		}
-		band.scratch = s.scratch[:width * height]
-	}
-	bands := (height + BAND_ROWS - 1) / BAND_ROWS
-	takers := make([]^Shader_Band, clamp(pool_count(s.pool), 1, bands), context.temp_allocator)
-	if len(s.runs) < len(takers) {
-		resize(&s.runs, len(takers))
-	}
-	band.runs = s.runs[:len(takers)]
-	for &t in takers {
-		t = &band
-	}
-	pool_run(s.pool, takers, shader_band_task, context.allocator)
-}
-
-@(private = "file")
-shader_band_task :: proc(t: thread.Task) {
-	b := (^^Shader_Band)(t.data)^
-	shader_bands(b, &b.runs[t.user_index])
-}
-
-@(private = "file")
-shader_bands :: proc(b: ^Shader_Band, scratch: ^oksl.Scratch) {
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	for {
-		i := sync.atomic_add(b.next, 1)
-		y := i * BAND_ROWS
-		if y >= b.height {
-			return
-		}
-		h := min(BAND_ROWS, b.height - y)
-		// The push block (the uniform block's address and each channel's
-		// texture and sampler) packed for the CPU, on the stack.
-		fp: oksl.Fixed_Push
-		push, opts := oksl.fixed_push(&fp, b.module, b.uniforms, b.sampler.images[:], {y = y, w = b.width, h = h})
-		if b.format != .RGBA16F {
-			oksl.run(&b.module.program, push, b.width, b.height, b.out, b.stride, scratch, opts)
-			continue
-		}
-		// Pixels the program discards keep the cleared target's values.
-		for row in y ..< y + h {
-			dst := slice.reinterpret([][4]f16, b.out[row * b.stride:][:b.width * size_of([4]f16)])
-			for x in 0 ..< b.width {
-				b.scratch[row * b.width + x] = {f32(dst[x][0]), f32(dst[x][1]), f32(dst[x][2]), f32(dst[x][3])}
-			}
-		}
-		oksl.run_f32(&b.module.program, push, b.width, b.height, b.scratch, scratch, opts)
-		for row in y ..< y + h {
-			dst := slice.reinterpret([][4]f16, b.out[row * b.stride:][:b.width * size_of([4]f16)])
-			for x in 0 ..< b.width {
-				v := b.scratch[row * b.width + x]
-				dst[x] = {f16(v[0]), f16(v[1]), f16(v[2]), f16(v[3])}
-			}
-		}
-	}
 }

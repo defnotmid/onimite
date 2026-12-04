@@ -10,7 +10,7 @@ import oanalyze "deps:odawg/analyze"
 import orender "deps:odawg/render"
 import obase "deps:odawg/base"
 import osong "deps:odawg/song"
-import common "deps:oicut/common"
+import work "deps:oplat/work"
 import om "../onimite"
 import script "../script"
 import vg "deps:ovg"
@@ -20,8 +20,8 @@ import vg "deps:ovg"
 // muted but still duck it, so it sounds as it does in the mix.
 
 // Builds the clips whose function the script's audio_add deferred (before
-// anything that plays or measures sound), side by side on the app's pool
-// or one after another without (clip_builds.odin); a failing build fails
+// anything that plays or measures sound), side by side on the app's lanes
+// or one after another with one (clip_builds.odin); a failing build fails
 // the command as the script's failure.
 @(private)
 build_audio :: proc(app: ^App_State) -> Error {
@@ -29,7 +29,7 @@ build_audio :: proc(app: ^App_State) -> Error {
 		return nil
 	}
 	s := &app.script
-	b := clip_builds_make(script.audio_pending_names(s), app.pool, app.background, s.shared, s.path, app.media.dir, s.args, s.props, s.clock, &app.video)
+	b := clip_builds_make(script.audio_pending_names(s), app.threads, s.shared, s.path, app.media.dir, s.args, s.props, s.clock, &app.video)
 	defer clip_builds_destroy(b)
 	clip_builds_wait(b)
 	if _, f := clip_builds_drain(b, &app.media, s); f.code != .None {
@@ -91,7 +91,7 @@ solo :: proc(placed: []om.Placed_Track, name: string) -> (heard: int) {
 audio_mix :: proc(app: ^App_State, r: ^om.Renderer, start, end: int, track := "") -> (mix: []f32, placed: [dynamic]om.Placed_Track, stats: om.Mix_Stats, err: Error) {
 	placed = placed_tracks(app, r, track) or_return
 	fps := r.video.fps
-	mix, stats = om.mix_tracks(placed[:], om.frames_to_samples(start, fps), om.frames_to_samples(end, fps), r.video.mix, &app.background_work.work_pool)
+	mix, stats = om.mix_tracks(placed[:], om.frames_to_samples(start, fps), om.frames_to_samples(end, fps), r.video.mix, app.threads)
 	return
 }
 
@@ -202,14 +202,23 @@ Analysis_Tables :: struct {
 	bands, stereo, crest: orender.Table,
 }
 
+// Filled on `lanes` lanes (odawg's lane code).
 @(private)
-analysis_tables :: proc(l, r: []f32, pool: ^common.Work_Pool) -> (t: Analysis_Tables) {
+analysis_tables :: proc(l, r: []f32, lanes: int) -> (t: Analysis_Tables) {
 	n := min(len(l), len(r))
 	a := context.temp_allocator
 	orender.table_init_frames(&t.bands, .Bands, n, ANALYSIS_STEP, 1, allocator = a)
 	orender.table_init_frames(&t.stereo, .Stereo, n, ANALYSIS_STEP, 1, allocator = a)
 	orender.table_init_frames(&t.crest, .Crest, n, ANALYSIS_STEP, 1, allocator = a)
-	orender.tables_fill(nil, {&t.bands, &t.stereo, &t.crest}, {l, r}, nil, pool)
+	Fill :: struct {
+		t:    ^Analysis_Tables,
+		l, r: []f32,
+	}
+	fill := Fill{&t, l, r}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		f := (^Fill)(data)
+		orender.tables_fill(nil, {&f.t.bands, &f.t.stereo, &f.t.crest}, {f.l, f.r}, nil)
+	}, &fill)
 	return
 }
 
@@ -306,7 +315,7 @@ audio_analyze :: proc(app: ^App_State, regs: Command_Regs) -> Error {
 	doc.silent_ranges = silent
 	from := om.frames_to_samples(start, fps)
 	n := len(l)
-	tables := analysis_tables(l, right, &app.background_work.work_pool)
+	tables := analysis_tables(l, right, app.threads)
 	mix_whole := analysis_measures(&tables, 0, n)
 	put_sound(&doc, mix_whole)
 	band_hz := make([]f64, len(orender.BAND_HZ), context.temp_allocator)
@@ -339,10 +348,10 @@ audio_analyze :: proc(app: ^App_State, regs: Command_Regs) -> Error {
 		bus_placed := slice.clone(placed[:], context.temp_allocator)
 		for b in r.video.buses {
 			count := solo(bus_placed, b.name)
-			bm, _ := om.mix_tracks(bus_placed, om.frames_to_samples(start, fps), om.frames_to_samples(end, fps), r.video.mix, &app.background_work.work_pool, context.temp_allocator)
+			bm, _ := om.mix_tracks(bus_placed, om.frames_to_samples(start, fps), om.frames_to_samples(end, fps), r.video.mix, app.threads, context.temp_allocator)
 			bl, br_ch := om.channels_from_interleaved(bm)
 			br := oanalyze.loudness_from_samples(bl, br_ch, om.MIX_RATE, context.temp_allocator)
-			append(&bus_tables, analysis_tables(bl, br_ch, &app.background_work.work_pool))
+			append(&bus_tables, analysis_tables(bl, br_ch, app.threads))
 			bus := Audio_Bus{name = b.name, tracks = count, integrated_lufs = level(br.integrated), true_peak_dbtp = level(br.true_peak)}
 			put_sound(&bus, analysis_measures(&bus_tables[len(bus_tables) - 1], 0, len(bl)))
 			append(&buses, bus)
@@ -650,7 +659,7 @@ audio_at :: proc(app: ^App_State, regs: Command_Regs) -> Error {
 // `top`: the row nearest each column, a band per row of pixels (filtered
 // between bands), 20 Hz at the bottom, dB through a dark-to-bright ramp.
 @(private = "file")
-spectrogram :: proc(c: ^vg.Canvas, p: ^vg.Path, table: ^orender.Table, width: int, top, height: f32) {
+spectrogram :: proc(vgr: ^vg.Renderer, c: ^vg.Canvas, p: ^vg.Path, table: ^orender.Table, width: int, top, height: f32) {
 	t := table
 	if t.rows == 0 {
 		return
@@ -665,7 +674,7 @@ spectrogram :: proc(c: ^vg.Canvas, p: ^vg.Path, table: ^orender.Table, width: in
 			px[0], px[1], px[2], px[3] = heat(v)
 		}
 	}
-	id, err := vg.create_image(c, vg.image_source_rgba(pixels, u32(width), u32(bands)), {})
+	id, err := vg.renderer_make_image(vgr, vg.image_source_rgba(pixels, u32(width), u32(bands)), {})
 	if err != nil {
 		return
 	}
@@ -756,7 +765,7 @@ write_waveform :: proc(app: ^App_State, r: ^om.Renderer, path: string, l, right,
 	lp.stroke.line_width = 1.5
 	vg.stroke_path(&c, &p, lp)
 
-	spectrogram(&c, &p, bands, W, SPEC_TOP, SPEC_H)
+	spectrogram(&vgr, &c, &p, bands, W, SPEC_TOP, SPEC_H)
 	// the axis at BAND_HZ's 20 Hz, 100 Hz, 1 kHz and 10 kHz
 	axis := [?]struct {
 		text: string,

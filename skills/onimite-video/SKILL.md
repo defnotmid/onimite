@@ -300,8 +300,8 @@ H.264 slices: only in a build with `-define:OICUT_PATENTED=true`; a release refu
 loading the script), `--software` (draw on the CPU; a machine without a GPU draws there anyway, renders and the
 preview window alike, and says so on stderr; so does one whose only Vulkan device is a CPU
 implementation of it, lavapipe or SwiftShader), `--scale S`,
-`--threads N` (default one per core: a quarter render songs, audio and `say()` lines, the
-rest frames; 1: everything on one thread; output does not depend on it).
+`--threads N` (default one per core: frames are built on N - 1 threads and drawn, decoded,
+mixed and encoded on N lanes; 1: everything on one thread; output does not depend on it).
 `-o x.webm` (or `--codec vp9`, whose default output is `out.webm`) writes a WebM: VP9 through
 oicut's own encoder in every build and on every machine, the sound as Opus. With the video's
 `background = "transparent"` it keeps the alpha, which Chrome, Firefox and Edge play as

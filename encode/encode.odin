@@ -5,7 +5,7 @@
 // H.265 with the HEVC Video Extensions; else the system's libavcodec,
 // loaded at run time), or by oicut's native encoders in a build with
 // -define:OICUT_PATENTED=true (`native_built_in`, `--native`); AV1 always by
-// oicut's own encoder, in every build, its tiles on the task pool. Those go
+// oicut's own encoder, in every build, its tiles on the encoder's lanes. Those go
 // in an MP4 with the audio mix as an interleaved AAC track. VP9, also
 // oicut's own in every build, goes in a WebM with the mix as Opus, and with
 // `transparent` the frames' alpha as a second VP9 stream, which browsers
@@ -22,8 +22,9 @@
 // software renders convert to I420 with `rgba_to_i420` on the thread that
 // drew them; both use oicut's conversion coefficients and produce identical
 // samples. A transparent video converts on that thread too, GPU or not,
-// with `rgba_to_i420a`: oicut's straight-alpha conversion. The native encoder, where built in, codes its slices on the
-// application's task pool, shared with the frame builders (`Pool_Work`).
+// with `rgba_to_i420a`: oicut's straight-alpha conversion. The native
+// encoder, where it is the one selected, codes each picture on lanes of the
+// encoder's own (`Options.lanes`).
 package onimite_encode
 
 import "core:fmt"
@@ -31,8 +32,10 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "base:runtime"
+import "deps:oicut/media"
 import native "deps:oicut/media/native"
 import video "deps:oicut/video"
+import work "deps:oplat/work"
 import om "../onimite"
 
 // The video codec: H.264, H.265 and AV1 go in an MP4, VP9 in a WebM.
@@ -154,9 +157,9 @@ Options :: struct {
 	// The bitstream's layout: the file depends on it, so it is never taken
 	// from the machine's cores or --threads.
 	slices:         int,
-	// The application's task pool (borrowed; nil codes slices on the
-	// encoder thread alone).
-	pool:           ^thread.Pool,
+	// How many lanes the native encoder codes a picture on, the encoder
+	// thread's own (0 or 1: that thread alone).
+	lanes:          int,
 	// Chapters the file carries (players list them): the first at 0, starts
 	// rising, each before the end. Copied at `open`.
 	chapters:       []Chapter,
@@ -237,11 +240,10 @@ Encoder :: struct {
 	// Set by any thread on the first failure; read with atomics.
 	failed:      bool,
 
-	// Encoder-thread state. The native encoder's slices run on the task
-	// pool through `work`; the encoder must not move while open (pool tasks
-	// point into it).
-	work:        om.Pool_Work,
+	// Encoder-thread state.
 	native:      native.Options,
+	// Where pictures are coded: lanes when the native encoder codes them.
+	team:        om.Lane_Team,
 	// The mix (interleaved stereo at the mix rate) and how much of it the
 	// video writer has been given.
 	mix:         []f32,
@@ -267,10 +269,9 @@ open :: proc(e: ^Encoder, path: string, width, height, fps: int, opts: Options =
 		cfg.transparency = .Straight
 	}
 	cfg.chapters = opts.chapters
-	om.pool_work_init(&e.work, opts.pool)
 	// A frame has at most one slice per macroblock row.
 	slices := opts.slices if opts.slices > 0 else NATIVE_SLICES
-	e.native = {pool = &e.work.work_pool, h264_slice_count = min(slices, (height + 15) / 16)}
+	e.native = {h264_slice_count = min(slices, (height + 15) / 16)}
 	cfg.native_options = &e.native
 	if opts.audio {
 		cfg.sample_rate = om.MIX_RATE
@@ -283,7 +284,9 @@ open :: proc(e: ^Encoder, path: string, width, height, fps: int, opts: Options =
 		video.destroy(&e.writer)
 		return code
 	}
-	_, e.backend = video.video_backend(&e.writer)
+	kind: media.Backend
+	kind, e.backend = video.video_backend(&e.writer)
+	om.lane_team_start(&e.team, opts.lanes if kind == .Native else 1)
 	e.worker = thread.create_and_start_with_poly_data(e, encode_loop, context)
 	return nil
 }
@@ -397,13 +400,26 @@ close :: proc(e: ^Encoder) -> Error {
 		ok = feed_audio(e, len(e.mix) / 2)
 	}
 	if ok {
-		if err := video.finish(&e.writer); err != .None {
-			set_error(e, {code = .Finish, movie = err, detail = e.writer.error_detail})
+		// (lane code: the native encoder codes the pictures it holds)
+		Finish :: struct {
+			e:   ^Encoder,
+			err: video.Error,
+		}
+		fin := Finish{e = e}
+		om.lane_team_run(&e.team, proc(data: rawptr) {
+			fin := (^Finish)(data)
+			err := video.finish(&fin.e.writer)
+			if lane, _ := work.lane_here(); lane == 0 {
+				fin.err = err
+			}
+		}, rawptr(&fin))
+		if fin.err != .None {
+			set_error(e, {code = .Finish, movie = fin.err, detail = e.writer.error_detail})
 			ok = false
 		}
 	}
+	om.lane_team_stop(&e.team)
 	video.destroy(&e.writer)
-	om.pool_work_destroy(&e.work)
 	for s in e.slots {
 		delete(s.own)
 	}
@@ -412,6 +428,7 @@ close :: proc(e: ^Encoder) -> Error {
 }
 
 destroy :: proc(e: ^Encoder) {
+	om.lane_team_stop(&e.team)
 	delete(e.failure.path)
 	e^ = {}
 }
@@ -499,19 +516,33 @@ encode_slot :: proc(e: ^Encoder, slot: ^Slot) {
 	if e.audio && !feed_audio(e, int((slot.frame + 1) * om.MIX_RATE / i64(e.fps))) {
 		return
 	}
-	ys, cs := slot.y_stride, slot.y_stride / 2
-	u := ys * e.height
-	err: video.Error
-	if slot.nv12 {
-		err = video.write_nv12(&e.writer, {slot.data[:u], slot.data[u:u + ys * e.height / 2]}, {ys, ys})
-	} else {
-		v := u + cs * e.height / 2
-		a := v + cs * e.height / 2
-		alpha := slot.data[a:][:ys * e.height] if e.transparent else nil
-		err = video.write_i420(&e.writer, {slot.data[:u], slot.data[u:v], slot.data[v:a]}, {ys, cs, cs}, alpha, ys)
+	Write :: struct {
+		e:    ^Encoder,
+		slot: ^Slot,
+		err:  video.Error,
 	}
-	if err != .None {
-		fail(e, {code = .Frame, frame = slot.frame, movie = err, detail = e.writer.error_detail})
+	w := Write{e = e, slot = slot}
+	// (lane code: every lane writes the picture, lane 0's result counts)
+	om.lane_team_run(&e.team, proc(data: rawptr) {
+		w := (^Write)(data)
+		e, slot := w.e, w.slot
+		ys, cs := slot.y_stride, slot.y_stride / 2
+		u := ys * e.height
+		err: video.Error
+		if slot.nv12 {
+			err = video.write_nv12(&e.writer, {slot.data[:u], slot.data[u:u + ys * e.height / 2]}, {ys, ys})
+		} else {
+			v := u + cs * e.height / 2
+			a := v + cs * e.height / 2
+			alpha := slot.data[a:][:ys * e.height] if e.transparent else nil
+			err = video.write_i420(&e.writer, {slot.data[:u], slot.data[u:v], slot.data[v:a]}, {ys, cs, cs}, alpha, ys)
+		}
+		if lane, _ := work.lane_here(); lane == 0 {
+			w.err = err
+		}
+	}, rawptr(&w))
+	if w.err != .None {
+		fail(e, {code = .Frame, frame = slot.frame, movie = w.err, detail = e.writer.error_detail})
 	}
 }
 

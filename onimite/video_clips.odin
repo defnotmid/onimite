@@ -91,6 +91,11 @@ Video_Source :: struct {
 	// * 4` bytes) on the CPU, for software renders (GPU ones convert in a
 	// program, video_yuv.odin).
 	to_rgba:  proc(data: rawptr, frame: Video_Frame, out: []u8),
+	// Optional decode-thread GPU upload: `take_images` claims the leased
+	// frame's plane images for `vgr`, and `return_images` hands back the
+	// planes drawn before them (vg.image_reusable) for reuse.
+	take_images:   proc(data: rawptr, clip: int, stream: int, vgr: rawptr) -> (planes: [4]vg.Image, ok: bool),
+	return_images: proc(data: rawptr, clip: int, stream: int, vgr: rawptr, planes: [4]vg.Image),
 }
 
 // The clip table: parallel arrays indexed by clip number, plus a name
@@ -290,46 +295,72 @@ video_clip_time :: proc(info: Video_Info, f: Frame, start_from, clip_start, spee
 
 // Canvas images showing clip frames, reused across frames: parallel arrays.
 Video_Images :: struct {
-	clip:       [dynamic]int,
-	image:      [dynamic]vg.Image_Id,
-	width:      [dynamic]int,
-	height:     [dynamic]int,
+	clip:         [dynamic]int,
+	image:        [dynamic]vg.Image,
+	width:        [dynamic]int,
+	height:       [dynamic]int,
 	// Frame index uploaded, and the render that last used the image.
-	shown:      [dynamic]int,
-	used_frame: [dynamic]int,
+	shown:        [dynamic]int,
+	used_frame:   [dynamic]int,
+	// The ovg frame of that render whose program converted it (Renderer.level):
+	// a frame drawn before that one (a content frame of a higher level) can't
+	// show it yet.
+	level:        [dynamic]int,
 	// The frame's planes (GPU renders convert them into `image`; invalid
 	// ids for planes the clip lacks), and the program that converts them.
-	planes:     [dynamic][4]vg.Image_Id,
-	yuv:        Yuv_Program,
+	planes:       [dynamic][4]vg.Image,
+	reuse_planes: [dynamic][4]vg.Image,
+	reuse_rgba:   [dynamic]vg.Image,
+	yuv:          Yuv_Program,
 	// Software renders: the frame converted on the CPU before its upload.
-	rgba:       [dynamic]u8,
+	rgba:         [dynamic]u8,
 	// Clip frames drawn inexactly in the last render (still decoding).
-	pending:    int,
+	pending:      int,
 	// How frame requests wait; set `.Nearest` for interactive previews.
-	wait:       Video_Wait,
+	wait:         Video_Wait,
 }
 
-video_images_destroy :: proc(vi: ^Video_Images, c: ^vg.Canvas) {
+video_images_destroy :: proc(vi: ^Video_Images, r: ^Renderer) {
 	for id in vi.image {
-		vg.delete_image(c, id)
+		vgr_destroy_image(r, id)
 	}
 	for planes in vi.planes {
 		for id in planes {
-			if vg.image_id_valid(id) {
-				vg.delete_image(c, id)
-			}
+			vgr_destroy_image(r, id)
 		}
 	}
-	yuv_program_destroy(&vi.yuv, c)
+	for planes in vi.reuse_planes {
+		for dev in planes {
+			vgr_destroy_image(r, dev)
+		}
+	}
+	for dev in vi.reuse_rgba {
+		vgr_destroy_image(r, dev)
+	}
+	yuv_program_destroy(&vi.yuv, &r.canvas)
 	delete(vi.clip)
 	delete(vi.image)
 	delete(vi.width)
 	delete(vi.height)
 	delete(vi.shown)
 	delete(vi.used_frame)
+	delete(vi.level)
 	delete(vi.planes)
+	delete(vi.reuse_planes)
+	delete(vi.reuse_rgba)
 	delete(vi.rgba)
 	vi^ = {wait = vi.wait}
+}
+
+// Initial RGBA8 image for slot `slot`: a render target on GPU (YUV conversion
+// writes into it) and a device image on software (each upload makes the next).
+@(private = "file")
+video_slot_make_image :: proc(r: ^Renderer, w, h: int) -> (vg.Image, vg.Error) {
+	if video_on_gpu(r) {
+		return vgr_create_target(r, u32(w), u32(h), .RGBA8, {.Premultiplied})
+	}
+	zero := make([]u8, w * h * 4, context.temp_allocator)
+	return vgr_make_image(r, vg.image_source_rgba(zero, u32(w), u32(h)), {.Premultiplied})
 }
 
 // The image showing clip `clip` at `seconds` (an index into
@@ -361,7 +392,7 @@ video_clip_image :: proc(r: ^Renderer, clip: int, stream: int, seconds: f64) -> 
 	frame_no := r.ctx.frame.global_index
 	for c, k in vi.clip {
 		if c != clip {continue}
-		if frame.ok && vi.shown[k] == frame.index && vi.width[k] == frame.width && vi.height[k] == frame.height {
+		if frame.ok && vi.shown[k] == frame.index && vi.width[k] == frame.width && vi.height[k] == frame.height && (vi.used_frame[k] != frame_no || vi.level[k] >= r.level) {
 			slot = k
 			break
 		}
@@ -377,12 +408,14 @@ video_clip_image :: proc(r: ^Renderer, clip: int, stream: int, seconds: f64) -> 
 	} else {
 		if slot < 0 || vi.width[slot] != frame.width || vi.height[slot] != frame.height {
 			if slot >= 0 {
-				vg.delete_image(&r.canvas, vi.image[slot])
+				vgr_destroy_image(r, vi.image[slot])
+				vgr_destroy_image(r, vi.reuse_rgba[slot])
+				vi.image[slot], vi.reuse_rgba[slot] = {}, {}
 				video_slot_planes_free(r, slot)
 			} else {
 				slot = video_slot_add(vi, clip)
 			}
-			id, err := vg.create_image_empty(&r.canvas, u32(frame.width), u32(frame.height), .RGBA8, {.Premultiplied})
+			id, err := video_slot_make_image(r, frame.width, frame.height)
 			if err != nil {
 				report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
 				return -1, false
@@ -390,19 +423,21 @@ video_clip_image :: proc(r: ^Renderer, clip: int, stream: int, seconds: f64) -> 
 			vi.image[slot], vi.width[slot], vi.height[slot], vi.shown[slot] = id, frame.width, frame.height, -1
 		}
 		if vi.shown[slot] != frame.index {
-			if !video_frame_upload(r, clip, slot, frame) {
+			if !video_frame_upload(r, clip, stream, slot, frame) {
 				return -1, false
 			}
-			vi.shown[slot] = frame.index
+			vi.shown[slot], vi.level[slot] = frame.index, r.level
 		}
 	}
 	vi.used_frame[slot] = frame_no
 	return slot, true
 }
 
-// Recording: an image of the clip's frame size (`Video_Info`, which is what
-// the decoder delivers) not used yet this frame, and an upload of the
-// frame to do when the frame is played.
+// Recording: the clip's frame as slot images the player fills when it plays
+// the record (each upload's four slots from `4 * its index` on): on the GPU
+// its planes, which the recorded program converts into the slot's target
+// image (of the clip's frame size, `Video_Info`, which is what the decoder
+// delivers); on the CPU the frame it converts itself.
 @(private = "file")
 video_clip_image_recorded :: proc(r: ^Renderer, clip: int, stream: int, seconds: f64) -> (slot: int, ok: bool) {
 	v := r.ctx.videos
@@ -419,28 +454,28 @@ video_clip_image_recorded :: proc(r: ^Renderer, clip: int, stream: int, seconds:
 	if slot < 0 {
 		slot = video_slot_add(vi, clip)
 	}
-	if vi.width[slot] != info.width || vi.height[slot] != info.height {
-		if vg.image_id_valid(vi.image[slot]) {
-			vg.delete_image(&r.canvas, vi.image[slot])
+	at := u32(4 * len(r.video_uploads))
+	planes: [4]vg.Image
+	if video_on_gpu(r) {
+		if vi.width[slot] != info.width || vi.height[slot] != info.height {
+			vgr_destroy_image(r, vi.image[slot])
+			vi.image[slot] = {}
+			id, err := video_slot_make_image(r, info.width, info.height)
+			if err != nil {
+				report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+				return -1, false
+			}
+			vi.image[slot], vi.width[slot], vi.height[slot] = id, info.width, info.height
 		}
-		video_slot_planes_free(r, slot)
-		id, err := vg.create_image_empty(&r.canvas, u32(info.width), u32(info.height), .RGBA8, {.Premultiplied})
-		if err != nil {
-			report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+		planes = video_plane_slots(info.format, info.width, info.height, at)
+		if !video_yuv_run(r, slot, info, planes) {
 			return -1, false
 		}
-		vi.image[slot], vi.width[slot], vi.height[slot] = id, info.width, info.height
+	} else {
+		vi.image[slot] = vg.slot_image(at, {{.Premultiplied}, u32(info.width), u32(info.height), .RGBA8})
+		vi.width[slot], vi.height[slot] = info.width, info.height
 	}
 	vi.used_frame[slot] = frame_no
-	// On the GPU the player gets the planes, which the recorded program
-	// converts; on the CPU it converts the frame itself.
-	planes: [4]vg.Image_Id
-	if video_on_gpu(r) {
-		if !video_slot_planes(r, slot, info) || !video_yuv_run(r, slot, info) {
-			return -1, false
-		}
-		planes = vi.planes[slot]
-	}
 	append(&r.video_uploads, Video_Upload{vi.image[slot], planes, v.handles[clip], stream, seconds})
 	return slot, true
 }
@@ -449,38 +484,91 @@ video_clip_image_recorded :: proc(r: ^Renderer, clip: int, stream: int, seconds:
 @(private = "file")
 video_slot_add :: proc(vi: ^Video_Images, clip: int) -> int {
 	append(&vi.clip, clip)
-	append(&vi.image, vg.Image_Id{})
+	append(&vi.image, vg.Image{})
 	append(&vi.width, 0)
 	append(&vi.height, 0)
 	append(&vi.shown, -1)
 	append(&vi.used_frame, -1)
-	append(&vi.planes, [4]vg.Image_Id{})
+	append(&vi.level, 0)
+	append(&vi.planes, [4]vg.Image{})
+	append(&vi.reuse_planes, [4]vg.Image{})
+	append(&vi.reuse_rgba, vg.Image{})
 	return len(vi.clip) - 1
 }
 
 // Puts `frame` into slot `slot`'s image: its planes uploaded and converted
 // on the GPU, or converted on the CPU and uploaded.
 @(private = "file")
-video_frame_upload :: proc(r: ^Renderer, clip: int, slot: int, frame: Video_Frame) -> bool {
+video_frame_upload :: proc(r: ^Renderer, clip: int, stream: int, slot: int, frame: Video_Frame) -> bool {
 	vi := &r.video_images
-	c := &r.canvas
+	src := r.ctx.videos.source
+	vgr := vgr_of(r)
 	if video_on_gpu(r) {
 		info := r.ctx.videos.infos[clip]
 		if !video_slot_planes(r, slot, info) {
 			return false
 		}
-		sources := video_plane_sources(frame)
-		for id, i in vi.planes[slot] {
-			if vg.image_id_valid(id) {
-				vg.update_image(c, id, sources[i], 0, 0)
+		handle := r.ctx.videos.handles[clip]
+		if src.take_images != nil {
+			if dev_planes, got := src.take_images(src.data, handle, stream, vgr); got {
+				// the slot's last planes (drawn by frames already submitted)
+				// go back to the decoder
+				prev: [4]vg.Image
+				vgr_lock(r)
+				for id, i in vi.planes[slot] {
+					if vg.image_valid(id) {
+						prev[i] = vg.image_reusable(vgr, id)
+						vi.planes[slot][i] = dev_planes[i]
+					}
+				}
+				vgr_unlock(r)
+				src.return_images(src.data, handle, stream, vgr, prev)
+				return video_yuv_run(r, slot, info, vi.planes[slot])
 			}
 		}
-		return video_yuv_run(r, slot, info)
+		if err := vgr_ensure_maker(r); err != nil {
+			report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+			return false
+		}
+		sources := video_plane_sources(frame)
+		for id, i in vi.planes[slot] {
+			if vg.image_valid(id) {
+				reuse := vi.reuse_planes[slot][i]
+				vi.reuse_planes[slot][i] = {}
+				dev, err := vg.make_image(&r.maker, sources[i], {}, reuse)
+				if err != nil {
+					report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+					return false
+				}
+				vgr_lock(r)
+				vi.reuse_planes[slot][i] = vg.image_reusable(vgr, id)
+				vgr_unlock(r)
+				vi.planes[slot][i] = dev
+			}
+		}
+		return video_yuv_run(r, slot, info, vi.planes[slot])
 	}
-	src := r.ctx.videos.source
+	if err := vgr_ensure_maker(r); err != nil {
+		report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+		return false
+	}
 	resize(&vi.rgba, frame.width * frame.height * 4)
 	src.to_rgba(src.data, frame, vi.rgba[:])
-	vg.update_image(c, vi.image[slot], vg.image_source_rgba(vi.rgba[:], u32(frame.width), u32(frame.height)), 0, 0)
+	reuse := vi.reuse_rgba[slot]
+	vi.reuse_rgba[slot] = {}
+	dev, err := vg.make_image(&r.maker, vg.image_source_rgba(vi.rgba[:], u32(frame.width), u32(frame.height)), {.Premultiplied}, reuse)
+	if err != nil {
+		report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
+		return false
+	}
+	// the slot's last image (drawn by frames already submitted) is the next
+	// one's backing
+	if old := vi.image[slot]; vg.image_valid(old) {
+		vgr_lock(r)
+		vi.reuse_rgba[slot] = vg.image_reusable(vgr, old)
+		vgr_unlock(r)
+	}
+	vi.image[slot] = dev
 	return true
 }
 

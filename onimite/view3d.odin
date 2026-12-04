@@ -9,7 +9,6 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "deps:o3d"
 import cv "deps:ocurves"
 import vg "deps:ovg"
@@ -23,7 +22,7 @@ import vg "deps:ovg"
 // scene as the script described it. Drawing makes what the media's 3D
 // tables lack (its meshes, its images' textures, its custom shaders), turns
 // the node into an `o3d.Scene` against them (`view3d_scene`) and renders
-// that: on the CPU at once (`o3d.software_render` on the renderer's pool),
+// that: on the CPU at once (`o3d.software_render` on the draw's lanes),
 // or, when the renderer's 3D layers render on a GPU (`Renderer.gpu3d`), as
 // a job the GPU's thread runs into the image before the frame is drawn
 // (view3d_gpu.odin).
@@ -982,17 +981,24 @@ view3d_shader_make :: proc(m: ^Media, sh: Shader_Material) {
 
 // ---- drawing ------------------------------------------------------------------------------
 
-// A 3D render the GPU's thread runs before the frame that shows it is drawn:
-// `scene` into canvas image `image` (`width x height` pixels).
+// A 3D layer's render, `scene` into image `image` (`width x height`
+// pixels), run between ovg frames (play_passes): after the content frame
+// that draws what it samples, before the frame that shows it.
 View3d_Job :: struct {
-	image:         vg.Image_Id,
+	image:         vg.Image,
 	width, height: u32,
 	scene:         o3d.Scene,
-	// The video maps' frames, each bound to its texture for this render.
+	// The ovg frame that shows it (0: the main frame; k: content frame k,
+	// a panel's), and the node: content frame `level + 1` draws its labels'
+	// and panels' nodes into their images and its video maps' frames.
+	level:         int,
+	node:          View3d,
+	contents:      [dynamic]View3d_Content,
+	// The images its external textures show for this render: the labels'
+	// and panels' images, the video maps' frames.
 	videos:        [dynamic]Video_Binding,
-	// Set by `view3d_gpu_prepare` for the canvas row that records it
-	// (`view3d_job_run`): the GPU and its o3d job, the tables; what the
-	// record said.
+	// Set by `view3d_gpu_prepare` for its GPU run (`view3d_gpu_run`): the
+	// GPU and its o3d job, the tables; what the record said.
 	gpu:           ^View3d_Gpu,
 	slot:          int,
 	media:         ^View3d_Media,
@@ -1000,29 +1006,33 @@ View3d_Job :: struct {
 	err:           o3d.Error,
 	// The image its depth goes to (a shader's depth input reads it; invalid:
 	// none), and the distance written where nothing is drawn.
-	depth_image:   vg.Image_Id,
+	depth_image:   vg.Image,
 	far:           f32,
-	// Rendered on the CPU at its row (`view3d_job_run` with no GPU): the
-	// renderer's software 3D renderer and task pool.
-	software:      ^o3d.Software,
-	pool:          ^thread.Pool,
+}
+
+// A label's or panel's nodes (`content`, `w x h` units) and the image
+// content frame `level + 1` draws them into.
+View3d_Content :: struct {
+	content: i32,
+	w, h:    f32,
+	image:   vg.Image,
 }
 
 // A 3D layer's depth image while a shader's group input is drawn: the
 // first layer drawn in it leaves its depth here.
 Depth_Capture :: struct {
-	image:         vg.Image_Id,
+	image:         vg.Image,
 	width, height: u32,
 }
 
 Video_Binding :: struct {
 	texture: o3d.Texture_Id,
-	image:   vg.Image_Id,
+	image:   vg.Image,
 }
 
 // The jobs of a frame, the first `count` of `list`; the jobs and their
 // scenes' arrays are reused frame after frame. Each job keeps its address
-// (the frame's canvas rows point at them).
+// (content frames add jobs while earlier ones are read).
 View3d_Jobs :: struct {
 	list:  [dynamic]^View3d_Job,
 	count: int,
@@ -1031,6 +1041,7 @@ View3d_Jobs :: struct {
 view3d_jobs_destroy :: proc(j: ^View3d_Jobs) {
 	for job in j.list {
 		o3d.scene_destroy(&job.scene)
+		delete(job.contents)
 		delete(job.videos)
 		free(job)
 	}
@@ -1123,14 +1134,13 @@ draw_view3d :: proc(r: ^Renderer, n: View3d) {
 		report(&r.ctx, .Warning, {code = .View3d_Zero_Size, x = n.x, y = n.y})
 		return
 	}
-	c := &r.canvas
 	sx, sy, shown := layer_scale(r)
 	if !shown {
 		return
 	}
 	pw, ph := layer_pixels(n.w, n.h, sx, sy)
 	image := frame_image(r, pw, ph)
-	if !vg.image_id_valid(image) {
+	if !vg.image_valid(image) {
 		return
 	}
 	made, made_shaped := view3d_make_geometry(r.media, n)
@@ -1142,15 +1152,17 @@ draw_view3d :: proc(r: ^Renderer, n: View3d) {
 	job := view3d_jobs_next(&s.jobs)
 	job.image, job.width, job.height = image, pw, ph
 	job.depth_image, job.far = {}, n.camera.far
+	job.level, job.node, job.media = r.level, n, v
+	clear(&job.contents)
+	clear(&job.videos)
 	// a shader's depth input reads this layer's depth, from this render
-	if d := r.depth_capture; d != nil && !vg.image_id_valid(d.image) {
+	if d := r.depth_capture; d != nil && !vg.image_valid(d.image) {
 		job.depth_image = frame_image(r, pw, ph, .RGBA16F)
 		d.image, d.width, d.height = job.depth_image, pw, ph
 	}
-	view3d_videos(r, n, job)
-	// each label's and panel's nodes drawn into an image, bound to its
-	// texture (a panel may draw a view3d of its own, which fills s.panels
-	// for itself)
+	// each label's and panel's nodes drawn into an image by the content
+	// frame, bound to its texture (a panel may draw a view3d of its own,
+	// which fills s.panels for itself)
 	labels := make([]View3d_Label_Sprite, len(n.labels), context.temp_allocator)
 	for l, i in n.labels {
 		labels[i].texture, labels[i].pixels = view3d_bind_content(r, job, i, l.content, l.w, l.h, sx, sy)
@@ -1173,26 +1185,50 @@ draw_view3d :: proc(r: ^Renderer, n: View3d) {
 	}
 	sync.shared_lock(&v.lock)
 	view3d_scene(r, n, &job.scene, {int(pw), int(ph)}, labels, opened)
-	job.scene.depth = vg.image_id_valid(job.depth_image)
+	job.scene.depth = vg.image_valid(job.depth_image)
 	sync.shared_unlock(&v.lock)
-	if r.gpu3d == nil {
-		// the CPU draws it at its row too, reading the images made before
-		// it, with what draws the renderer's frames
-		d := renderer_cpu(r)
-		job.software, job.pool, job.media = &d.software, d.pool, v
-	}
-	// rendered at this point of the canvas's rows: after the images it
-	// samples (clips' frames, labels) were made, before the layer shows it
-	vg.run_external(c, view3d_job_run, job)
+	// rendered before this frame is drawn (play_passes)
 	fill_layer(r, image, {n.x, n.y, n.w, n.h}, n.opacity)
+}
+
+// Records content frame `level + 1` on the canvas, a `width x height` frame
+// that draws only into images: what the 3D layers of frame `level` sample
+// (their labels' and panels' nodes, their video maps' frames, converted on
+// the GPU). Every level with a layer has one, empty or not: its head also
+// initializes the images made for them, which o3d then writes. A panel's
+// own 3D layer adds the next level. False when no layer is at `level`.
+view3d_record_contents :: proc(r: ^Renderer, level: int, width, height: u32) -> bool {
+	jobs := &r.view3d.jobs
+	c := &r.canvas
+	found := false
+	// (nested layers join the list as it is read)
+	for k := 0; k < jobs.count; k += 1 {
+		job := jobs.list[k]
+		if job.level != level {
+			continue
+		}
+		if !found {
+			found = true
+			vg.canvas_motion_blur(c, false)
+			vg.set_size(c, width, height)
+			vg.reset(c)
+			r.level = level + 1
+		}
+		for ct in job.contents {
+			draw_content_into(r, ct.content, ct.w, ct.h, ct.image)
+		}
+		view3d_videos(r, job.node, job)
+	}
+	r.level = 0
+	return found
 }
 
 // The frames the video maps of node `n` show on its clock (from its start,
 // looping), each an image of the renderer's bound to its texture for the
-// job's render (the GPU's or the CPU's).
+// job's render (the GPU's or the CPU's), after its labels' and panels'.
+// Recorded in the job's content frame, where the GPU converts them.
 @(private = "file")
 view3d_videos :: proc(r: ^Renderer, n: View3d, job: ^View3d_Job) {
-	clear(&job.videos)
 	add :: proc(r: ^Renderer, n: View3d, job: ^View3d_Job, name: string) {
 		v := r.ctx.videos
 		clip, is_video := v.by_name[name]
@@ -1713,20 +1749,21 @@ View3d_Label_Sprite :: struct {
 	pixels:  [2]f32,
 }
 
-// Draws `content` (`w` x `h`) into an image at the layer's scale and binds
-// it, for the job's render, to the layer's `i`th external texture (made the
-// first time a layer has that many); its texture and pixel size, zero when
-// it draws nothing.
+// An image at the layer's scale for `content` (`w` x `h`), which the job's
+// content frame draws, bound for the job's render to the layer's `i`th
+// external texture (made the first time a layer has that many); its
+// texture and pixel size, zero when there is none.
 @(private = "file")
 view3d_bind_content :: proc(r: ^Renderer, job: ^View3d_Job, i: int, content: i32, w, h, sx, sy: f32) -> (texture: o3d.Texture_Id, pixels: [2]f32) {
 	pw := u32(clamp(math.ceil(w * sx), 1, 4096))
 	ph := u32(clamp(math.ceil(h * sy), 1, 4096))
 	// Half floats: an 8-bit texel keeps few levels of a faint gradient (a
 	// flare's at low alpha), which the sRGB curve then spreads into bands.
-	img := draw_content(r, content, w, h, pw, ph, .RGBA16F)
-	if !vg.image_id_valid(img) {
+	img := frame_image(r, pw, ph, .RGBA16F)
+	if !vg.image_valid(img) {
 		return
 	}
+	append(&job.contents, View3d_Content{content, w, h, img})
 	v := &r.media.view3d
 	{
 		context.allocator = v.allocator

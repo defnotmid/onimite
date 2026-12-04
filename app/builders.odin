@@ -1,12 +1,13 @@
 package onimite_app
 
 import "base:runtime"
+import "core:sync"
 import "core:thread"
 import vg "deps:ovg"
 import om "../onimite"
 import script "../script"
 
-// Frame builders for `render`: frames are built as tasks on the app's pool,
+// Frame builders for `render`: frames are built on threads of their own,
 // several at once, and the render loop takes them in frame order. Each
 // builder owns a script state (the script loaded again: render procs are
 // pure per frame; load-time data made with `shared` / `path_data` comes
@@ -14,18 +15,19 @@ import script "../script"
 // output slots (one being built, one handed over). A builder records the
 // frame (ovg commands, vertices, image work); the loop plays it with the
 // builder's `Frame_Player`, on the GPU or on one software backend whose
-// bands run on the pool, so the working set of drawing (layer images,
+// bands run on the loop's lanes, so the working set of drawing (layer images,
 // scratch, the shaders' shading) exists once, not once per builder. Clip
 // frames are asked for in frame order: the loop plays in order, as the
 // decoders serve one position per clip.
 //
-// Builders start one at a time: the set grows by one, up to one per pool
-// worker, whenever the loop would wait for its next frame from a builder
+// Builders start one at a time: the set grows by one, up to one per thread
+// beside the loop's, whenever the loop would wait for its next frame from a builder
 // that has built one before, so a render bound by the GPU or the encoder
 // keeps few script states while one bound by building uses every core. A
 // builder loads its script in its first task; waiting on that says nothing
-// about building (and growing then would start another load). With no pool there is one builder, run on the loop's thread: the
-// same rows and kernels, one frame after another.
+// about building (and growing then would start another load). With one
+// thread there is one builder, run on the loop's thread: the same rows and
+// kernels, one frame after another.
 //
 // Multipass shaders keep feedback buffers from frame to frame, which every
 // builder's renderer would have to catch up with on its own (feedback.odin).
@@ -34,7 +36,7 @@ import script "../script"
 // (the lead), so the buffers advance once per frame; frames already handed
 // to the others are still taken, in order.
 //
-// Media images decode on first use. With a pool, a scout (one more script
+// Media images decode on first use. With threads, a scout (one more script
 // state) builds every SCOUT_STEP-th frame up to SCOUT_AHEAD frames past the
 // ones being built and decodes the images they show, so builders rarely
 // wait for a decode; the pixels are the same either way. Images count as
@@ -44,7 +46,8 @@ SCOUT_AHEAD :: 90
 SCOUT_STEP :: 6
 
 Builder :: struct {
-	job:      om.Pool_Job,
+	worker:   Task_Thread,
+	running:  bool,
 	run:      ^Build_Run,
 	script:   script.Script,
 	renderer: om.Renderer,
@@ -79,18 +82,17 @@ Build_Run :: struct {
 	media:        ^om.Media,
 	scale:        f32,
 	software:     bool,
-	// The GPU the player renders 3D layers on (nil: the builders draw them).
+	// The GPU the player renders 3D layers on (nil: it renders them on the CPU).
 	gpu3d:        ^om.View3d_Gpu,
-	// CPU renders: what the loop draws every builder's frames with (the
-	// shaders' shading, 3D), set as each builder's renderer's.
-	cpu:          ^om.Cpu_Drawing,
 	// What the loop draws every builder's frames with (one for the render,
 	// on the loop's thread): each builder's canvas is a target of it.
 	renderer:     ^vg.Renderer,
+	hub:          ^om.Image_Hub,
 }
 
 Scout :: struct {
-	job:      om.Pool_Job,
+	worker:   Task_Thread,
+	running:  bool,
 	run:      ^Build_Run,
 	script:   script.Script,
 	renderer: om.Renderer,
@@ -102,7 +104,10 @@ Scout :: struct {
 }
 
 Builder_Set :: struct {
-	pool:     ^thread.Pool,
+	// Builders (and the scout) run on threads of their own (false: one
+	// builder, on the loop's thread).
+	threaded: bool,
+	run:      ^Build_Run,
 	builders: []Builder,
 	scout:    Scout,
 	active:   int,
@@ -118,20 +123,18 @@ Builder_Set :: struct {
 	lead:     int,
 }
 
-// Up to one builder per pool worker (the loop's thread plays and encodes),
-// one with no pool; never more than frames. `ordered`: the first frame has
-// multipass shaders, so one builder builds them all. Call on the thread of
-// `run.renderer`: it takes each builder's and the scout's target.
-builder_set_init :: proc(s: ^Builder_Set, run: ^Build_Run, pool: ^thread.Pool, start, end: int, ordered := false) {
-	n := clamp(om.pool_count(pool) if pool != nil else 1, 1, max(end - start, 1))
-	s^ = {pool = pool, builders = make([]Builder, n), order = make([]int, n), next = start, end = end}
+// Up to one builder per thread beside the loop's (which plays and encodes),
+// one with one thread; never more than frames. `ordered`: the first frame
+// has multipass shaders, so one builder builds them all. Call on the thread
+// of `run.renderer`: it takes each builder's and the scout's target.
+builder_set_init :: proc(s: ^Builder_Set, run: ^Build_Run, threads, start, end: int, ordered := false) {
+	n := clamp(threads - 1, 1, max(end - start, 1))
+	s^ = {threaded = threads > 1, run = run, builders = make([]Builder, n), order = make([]int, n), next = start, end = end}
 	for &b in s.builders {
 		b.run = run
-		b.job.procedure = builder_task
 		b.target = vg.renderer_target(run.renderer)
 	}
 	s.scout = {run = run, frame = start, target = vg.renderer_target(run.renderer)}
-	s.scout.job.procedure = scout_task
 	if ordered {
 		builder_set_lead(s, 0)
 		s.active = 1
@@ -148,18 +151,22 @@ builder_set_lead :: proc(s: ^Builder_Set, k: int) {
 }
 
 builder_set_destroy :: proc(s: ^Builder_Set) {
-	om.pool_join(&s.scout.job)
+	task_thread_stop(&s.scout.worker)
+	s.scout.running = false
 	if s.scout.ready {
 		om.renderer_destroy(&s.scout.renderer)
 	}
 	script.unload(&s.scout.script)
 	for &b in s.builders {
-		om.pool_join(&b.job)
+		task_thread_stop(&b.worker)
+		b.running = false
 		if b.ready {
 			om.renderer_destroy(&b.renderer)
 		}
 		script.unload(&b.script)
 		for &o in b.out {
+			// images a record never played let go of: no frame draws them now
+			om.retired_images_destroy(s.run.renderer, &o.record.retired)
 			om.frame_record_destroy(&o.record)
 		}
 	}
@@ -188,7 +195,12 @@ builder_set_spawn :: proc(s: ^Builder_Set, k: int) {
 	s.next += 1
 	s.order[(s.head + s.count) % len(s.order)] = k
 	s.count += 1
-	om.pool_spawn(s.pool, &b.job, runtime.heap_allocator())
+	if !s.threaded {
+		builder_task(b)
+		return
+	}
+	b.running = true
+	task_thread_run(&b.worker, builder_task, b)
 }
 
 // The next frame in order: waits for it, gives its builder the next frame
@@ -202,10 +214,13 @@ builder_set_take :: proc(s: ^Builder_Set) -> (out: ^Built_Frame, k: int, err: Er
 	s.head = (s.head + 1) % len(s.order)
 	s.count -= 1
 	b := &s.builders[k]
-	if b.taken > 0 && om.pool_job_running(&b.job) {
+	if b.taken > 0 && b.running && !task_thread_idle(&b.worker) {
 		builder_set_grow(s)
 	}
-	om.pool_join(&b.job)
+	if b.running {
+		task_thread_wait(&b.worker)
+		b.running = false
+	}
 	b.taken += 1
 	if b.failure.code != .None {
 		return nil, k, b.failure.code
@@ -226,29 +241,33 @@ builder_set_take :: proc(s: ^Builder_Set) -> (out: ^Built_Frame, k: int, err: Er
 @(private = "file")
 scout_poke :: proc(s: ^Builder_Set) {
 	sc := &s.scout
-	if s.pool == nil || sc.failed || om.pool_job_running(&sc.job) {
+	if !s.threaded || sc.failed || (sc.running && !task_thread_idle(&sc.worker)) {
 		return
 	}
-	om.pool_join(&sc.job)
+	if sc.running {
+		task_thread_wait(&sc.worker)
+		sc.running = false
+	}
 	sc.frame = max(sc.frame + SCOUT_STEP, s.next)
 	if sc.frame < min(s.next + SCOUT_AHEAD, s.end) {
-		om.pool_spawn(s.pool, &sc.job, runtime.heap_allocator())
+		sc.running = true
+		task_thread_run(&sc.worker, scout_task, sc, .Low)
 	} else {
 		sc.frame -= SCOUT_STEP
 	}
 }
 
 @(private = "file")
-scout_task :: proc(job: ^om.Pool_Job) {
+scout_task :: proc(data: rawptr) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	sc := container_of(job, Scout, "job")
+	sc := (^Scout)(data)
 	run := sc.run
 	if !sc.ready {
 		if script.load(&sc.script, run.script_path, run.script_args, run.media, run.shared, run.script_props, clock = run.clock) != nil {
 			sc.failed = true
 			return
 		}
-		if om.renderer_init(&sc.renderer, &sc.script.video, run.media, run.scale, nil, target = sc.target) != nil {
+		if om.renderer_init(&sc.renderer, &sc.script.video, run.media, run.scale, nil, target = sc.target, hub = run.hub) != nil {
 			sc.failed = true
 			return
 		}
@@ -258,9 +277,9 @@ scout_task :: proc(job: ^om.Pool_Job) {
 }
 
 @(private = "file")
-builder_task :: proc(job: ^om.Pool_Job) {
+builder_task :: proc(data: rawptr) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	b := container_of(job, Builder, "job")
+	b := (^Builder)(data)
 	if !b.ready && !builder_setup(b) {
 		return
 	}
@@ -278,51 +297,132 @@ builder_setup :: proc(b: ^Builder) -> bool {
 		b.failure = {code = .Script, script = b.script.failure}
 		return false
 	}
-	if err := om.renderer_init(&b.renderer, &b.script.video, run.media, run.scale, nil, target = b.target); err != nil {
+	if err := om.renderer_init(&b.renderer, &b.script.video, run.media, run.scale, nil, target = b.target, hub = run.hub); err != nil {
 		b.failure = {code = .Renderer, render = err}
 		return false
 	}
 	b.renderer.plays_on_gpu = !run.software
 	b.renderer.gpu3d = run.gpu3d
-	b.renderer.cpu = run.cpu
 	b.ready = true
 	return true
 }
 
 // ---- PNG writing ------------------------------------------------------------------
 
-// A frame read back from the GPU, written as a PNG by a pool task.
+// A frame read back from the GPU, written as a PNG on a thread of its own.
 Png_Job :: struct {
-	job:    om.Pool_Job,
-	pixels: []u8,
-	width:  u32,
-	height: u32,
-	path:   string,
-	failed: bool,
+	worker:  Task_Thread,
+	running: bool,
+	pixels:  []u8,
+	width:   u32,
+	height:  u32,
+	path:    string,
+	failed:  bool,
 }
 
-// Writes `pixels` (taken) to `path` (taken) on the pool, once the job's
-// previous file is written.
-png_job_start :: proc(j: ^Png_Job, pixels: []u8, w, h: u32, path: string, pool: ^thread.Pool) {
-	om.pool_join(&j.job)
-	j.job.procedure = png_task
+png_job_join :: proc(j: ^Png_Job) {
+	if j.running {
+		task_thread_wait(&j.worker)
+		j.running = false
+	}
+}
+
+// Writes `pixels` (taken) to `path` (taken) on the job's thread (`threaded`
+// false: here), once the job's previous file is written.
+png_job_start :: proc(j: ^Png_Job, pixels: []u8, w, h: u32, path: string, threaded: bool) {
+	png_job_join(j)
 	delete(j.pixels)
 	delete(j.path)
 	j.pixels, j.width, j.height, j.path = pixels, w, h, path
-	om.pool_spawn(pool, &j.job, runtime.heap_allocator())
+	if !threaded {
+		png_task(j)
+		return
+	}
+	j.running = true
+	task_thread_run(&j.worker, png_task, j, .Low)
 }
 
 @(private = "file")
-png_task :: proc(job: ^om.Pool_Job) {
+png_task :: proc(data: rawptr) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	j := container_of(job, Png_Job, "job")
+	j := (^Png_Job)(data)
 	j.failed = !write_png(j.path, j.pixels, j.width, j.height)
 }
 
 png_jobs_destroy :: proc(jobs: []Png_Job) {
 	for &j in jobs {
-		om.pool_join(&j.job)
+		png_job_join(&j)
+		task_thread_stop(&j.worker)
 		delete(j.pixels)
 		delete(j.path)
+	}
+}
+
+// ---- task threads ------------------------------------------------------------------
+
+// A thread of the render's own that runs one task at a time (a builder's
+// frames, the scout's steps, a PNG job's writes): started on its first task
+// and kept, waiting between tasks, until task_thread_stop.
+Task_Thread :: struct {
+	thread: ^thread.Thread,
+	task:   proc(data: rawptr),
+	data:   rawptr,
+	// Posted for each task (and once more to stop), and by the thread as
+	// each task is done.
+	go:     sync.Sema,
+	done:   sync.Sema,
+	// A task runs (atomic): set as it is handed over, cleared once it is done.
+	busy:   bool,
+	// (atomic) the thread ends at its next wait
+	quit:   bool,
+}
+
+// Hands `task(data)` to the thread (none may be running on it).
+task_thread_run :: proc(t: ^Task_Thread, task: proc(data: rawptr), data: rawptr, priority := thread.Thread_Priority.Normal) {
+	t.task, t.data = task, data
+	sync.atomic_store(&t.busy, true)
+	if t.thread == nil {
+		// (its temp allocator goes with the thread)
+		t.thread = thread.create_and_start_with_data(t, task_thread_loop, priority = priority)
+	}
+	sync.sema_post(&t.go)
+}
+
+// Whether the task handed over last is done.
+task_thread_idle :: proc(t: ^Task_Thread) -> bool {
+	return !sync.atomic_load(&t.busy)
+}
+
+// Waits for the task handed over last.
+task_thread_wait :: proc(t: ^Task_Thread) {
+	sync.sema_wait(&t.done)
+}
+
+// Ends the thread once the task handed over last is done.
+task_thread_stop :: proc(t: ^Task_Thread) {
+	if t.thread == nil {
+		return
+	}
+	if sync.atomic_load(&t.busy) {
+		sync.sema_wait(&t.done)
+	}
+	sync.atomic_store(&t.quit, true)
+	sync.sema_post(&t.go)
+	thread.join(t.thread)
+	thread.destroy(t.thread)
+	t^ = {}
+}
+
+@(private = "file")
+task_thread_loop :: proc(data: rawptr) {
+	t := (^Task_Thread)(data)
+	for {
+		sync.sema_wait(&t.go)
+		if sync.atomic_load(&t.quit) {
+			return
+		}
+		t.task(t.data)
+		sync.atomic_store(&t.busy, false)
+		sync.sema_post(&t.done)
 	}
 }

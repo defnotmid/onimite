@@ -3,9 +3,11 @@ package onimite_speech
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:sync"
 import "core:testing"
 import "deps:ottis/assets"
-import common "deps:oicut/common"
+import "deps:ottis/pocket"
+import work "deps:oplat/work"
 
 // The key changes with everything a line's samples depend on and nothing
 // else.
@@ -113,13 +115,10 @@ test_store_hit_is_synthesis :: proc(t: ^testing.T) {
 	testing.expect(t, a.ready && len(a.samples) > 0 && len(a.words) == 6)
 	testing.expect_value(t, word_text(a, 3), "lamp")
 
-	// again, beside another line, the two on a pool: the same samples
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 2)
-	defer common.destroy_static_pool(&pool)
+	// again, beside another line, the two on two lanes: the same samples
 	both: [2]Line
 	fails2: [2]Failure
-	synthesize({{"Below, the sea was loud.", o}, {text, o}}, both[:], fails2[:], &pool.work_pool)
+	synthesize({{"Below, the sea was loud.", o}, {text, o}}, both[:], fails2[:], 2)
 	defer for &l in both {
 		line_destroy(&l)
 	}
@@ -135,4 +134,89 @@ test_store_hit_is_synthesis :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(a.words, c.words))
 	testing.expect(t, slice.equal(a.chunks, c.chunks))
 	testing.expect(t, slice.equal(a.text, c.text))
+}
+
+// Inside stopped lanes (`work.run_lanes` with its stop set), synthesize marks unrun lines `.Stopped`
+// without recording them in `tts.failed`, even when `ottis`'s
+// `synthesize_batch` populates `res.err` for unrun lines, so the same line
+// synthesizes on the next call (the final check needs ottis's model files).
+@(test)
+test_synthesize_stopped_job :: proc(t: ^testing.T) {
+	text :: "The stopped line ran later."
+	o := Options{voice = DEFAULT_VOICE, seed = 1, temperature = DEFAULT_TEMPERATURE}
+	k := line_key(text, o)
+
+	// 1. Pre-stopped synthesize call returns `.Stopped` and leaves no `tts.failed` entry.
+	Ctx :: struct {
+		opts: Options,
+		line: [1]Line,
+		fail: [1]Failure,
+	}
+	stop := true
+	ctx := Ctx{opts = o}
+	work.run_lanes(1, proc(data: rawptr) {
+		c := (^Ctx)(data)
+		synthesize({{text, c.opts}}, c.line[:], c.fail[:])
+	}, &ctx, &stop)
+	defer line_destroy(&ctx.line[0])
+	testing.expect(t, !ctx.line[0].ready)
+	testing.expect_value(t, len(ctx.line[0].samples), 0)
+	testing.expect_value(t, ctx.fail[0].code, Error.Stopped)
+	{
+		sync.guard(&tts.lock)
+		testing.expect(t, k not_in tts.failed)
+	}
+
+	// 2. Stopped `pocket.synthesize_batch` sets `res.err` without audio; `finish_batch`
+	// still treats it as `.Stopped` and does not populate `tts.failed`.
+	Batch_Ctx :: struct {
+		opts:         Options,
+		result:       [1]pocket.Result,
+		had_err:      bool,
+		had_no_audio: bool,
+		line:         [1]Line,
+		fail:         [1]Failure,
+	}
+	bctx := Batch_Ctx{opts = o}
+	work.run_lanes(2, proc(data: rawptr) {
+		c := (^Batch_Ctx)(data)
+		pjobs := [1]pocket.Job{{text = text}}
+		pocket.synthesize_batch(nil, pjobs[:], c.result[:], context.allocator)
+		if lane, _ := work.lane_here(); lane != 0 {
+			return
+		}
+		c.had_err = c.result[0].err != nil
+		c.had_no_audio = len(c.result[0].audio) == 0
+		reqs := [1]Request{{text, c.opts}}
+		of := [1]int{0}
+		sync.guard(&tts.lock)
+		finish_batch(reqs[:], of[:], c.result[:], c.line[:], c.fail[:])
+	}, &bctx, &stop)
+	defer line_destroy(&bctx.line[0])
+	testing.expect(t, bctx.had_err)
+	testing.expect(t, bctx.had_no_audio)
+	testing.expect(t, !bctx.line[0].ready)
+	testing.expect_value(t, len(bctx.line[0].samples), 0)
+	testing.expect_value(t, bctx.fail[0].code, Error.Stopped)
+	{
+		sync.guard(&tts.lock)
+		testing.expect(t, k not_in tts.failed)
+	}
+
+	// 3. Same line synthesizes cleanly on the next call (needs ottis's model files).
+	root, rerr := assets.data_dir(context.temp_allocator)
+	if rerr != nil || !os.exists(assets.path_in(root, assets.ALIGNER.path)) || !os.exists(assets.path_in(root, assets.BUNDLE[4].path)) {
+		fmt.eprintln("test_synthesize_stopped_job (retry): ottis's files are not downloaded, skipped")
+		return
+	}
+	lines2: [1]Line
+	fails2: [1]Failure
+	synthesize({{text, o}}, lines2[:], fails2[:])
+	defer line_destroy(&lines2[0])
+	testing.expect_value(t, fails2[0].code, Error.None)
+	testing.expect(t, lines2[0].ready && len(lines2[0].samples) > 0)
+	{
+		sync.guard(&tts.lock)
+		testing.expect(t, k not_in tts.failed)
+	}
 }

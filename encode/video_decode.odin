@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 import native "deps:oicut/media/native"
 import video "deps:oicut/video"
+import vg "deps:ovg"
 import om "../onimite"
 
 // Video clip decoding for onimite' `Video_Source`: per clip, a stream per
@@ -50,6 +51,11 @@ Video_Decoders :: struct {
 	// native against 27-40 ms on Vulkan, so interactive previews set it;
 	// exports keep hardware decoding. Read when a clip's thread starts.
 	native:  bool,
+	// Active GPU renderer workers upload decoded planes for directly
+	// (`video_decoders_bind` / `video_decoders_unbind`).
+	vgr:        ^vg.Renderer,
+	vgr_is_gpu: bool,
+	vgr_gen:    u64,
 }
 
 Clip_Slot_State :: enum u8 {
@@ -79,6 +85,7 @@ Clip_Worker :: struct {
 	mutex:      sync.Mutex,
 	work:       sync.Cond, // wakes the thread
 	ready:      sync.Cond, // wakes waiting requests
+	made_cond:  sync.Cond, // wakes unbind waiting on worker's make_image
 	target:     f64,
 	generation: u64,
 	stop:       bool,
@@ -107,11 +114,19 @@ Clip_Worker :: struct {
 	// The end is the next frame's time (or the clip's end), not a guess.
 	final:      [CLIP_RING_SLOTS]bool,
 	index:      [CLIP_RING_SLOTS]int,
-	// Each slot's planes (Y', Cb, Cr, alpha) in its own buffer, made on
+	// Each slot's planes (Y', Cb, Cr, alpha) in its own buffer, grown on
 	// its first frame.
-	buffers:    [CLIP_RING_SLOTS][]u8,
+	buffers:    [CLIP_RING_SLOTS][dynamic]u8,
 	planes:     [CLIP_RING_SLOTS][4][]u8,
 	leased:     int, // slot lent to the caller, or -1
+	// Worker GPU image upload state (bound renderer `maker_vgr`).
+	maker:        vg.Image_Maker,
+	maker_vgr:    ^vg.Renderer,
+	maker_gen:    u64,
+	making:       bool,
+	dev_planes:   [CLIP_RING_SLOTS][4]vg.Image,
+	dev_gen:      [CLIP_RING_SLOTS]u64,
+	reuse_planes: [dynamic][4]vg.Image,
 }
 
 video_decoders_init :: proc(d: ^Video_Decoders, native := false) {
@@ -122,17 +137,92 @@ video_decoders_init :: proc(d: ^Video_Decoders, native := false) {
 
 // Stops every decode thread and frees the clips.
 video_decoders_destroy :: proc(d: ^Video_Decoders) {
+	if vgr := d.vgr; vgr != nil {
+		video_decoders_unbind(d, vgr)
+	}
 	for streams in d.workers {
-		clip_streams_free(streams)
+		clip_streams_free(streams, nil)
 	}
 	delete(d.workers)
 	delete(d.refs)
 	d^ = {}
 }
 
+// Binds decode workers to upload decoded frame planes onto `vgr` when `is_gpu`.
+video_decoders_bind :: proc(d: ^Video_Decoders, vgr: ^vg.Renderer, is_gpu: bool) {
+	sync.mutex_lock(&d.mutex)
+	old := d.vgr
+	sync.mutex_unlock(&d.mutex)
+	if old != nil && old != vgr {
+		video_decoders_unbind(d, old)
+	}
+	sync.mutex_lock(&d.mutex)
+	d.vgr = vgr
+	d.vgr_is_gpu = is_gpu
+	d.vgr_gen += 1
+	sync.mutex_unlock(&d.mutex)
+}
+
+// Detaches `vgr` from decode workers before `vg.renderer_destroy(vgr)`, waiting
+// for any in-flight worker `make_image` calls and retiring pending images.
+video_decoders_unbind :: proc(d: ^Video_Decoders, vgr: ^vg.Renderer) {
+	if vgr == nil {
+		return
+	}
+	sync.mutex_lock(&d.mutex)
+	if d.vgr != vgr {
+		sync.mutex_unlock(&d.mutex)
+		return
+	}
+	d.vgr = nil
+	d.vgr_is_gpu = false
+	d.vgr_gen += 1
+	workers := make([dynamic]^Clip_Worker, 0, len(d.workers), context.temp_allocator)
+	for streams in d.workers {
+		for w in streams {
+			if w != nil {
+				append(&workers, w)
+			}
+		}
+	}
+	sync.mutex_unlock(&d.mutex)
+
+	for w in workers {
+		sync.mutex_lock(&w.mutex)
+		for w.making {
+			sync.cond_wait(&w.made_cond, &w.mutex)
+		}
+		had_maker := w.maker_vgr == vgr
+		maker := w.maker
+		dev_planes := w.dev_planes
+		reuse_copy := make([][4]vg.Image, len(w.reuse_planes), context.temp_allocator)
+		copy(reuse_copy, w.reuse_planes[:])
+		w.dev_planes = {}
+		w.dev_gen = {}
+		clear(&w.reuse_planes)
+		w.maker = {}
+		w.maker_vgr = nil
+		w.maker_gen = 0
+		sync.mutex_unlock(&w.mutex)
+		if had_maker {
+			for planes in dev_planes {
+				for dev in planes {
+					vg.image_destroy(vgr, dev)
+				}
+			}
+			for planes in reuse_copy {
+				for dev in planes {
+					vg.image_destroy(vgr, dev)
+				}
+			}
+			vg.image_maker_destroy(&maker)
+		}
+	}
+}
+
 // Stops a clip's decode threads and frees its streams.
 @(private = "file")
-clip_streams_free :: proc(streams: [CLIP_STREAMS]^Clip_Worker) {
+clip_streams_free :: proc(streams: [CLIP_STREAMS]^Clip_Worker, vgr: ^vg.Renderer) {
 	for w in streams {
 		if w == nil {
 			continue
@@ -145,9 +235,23 @@ clip_streams_free :: proc(streams: [CLIP_STREAMS]^Clip_Worker) {
 			thread.join(w.thread)
 			thread.destroy(w.thread)
 		}
+		if vgr != nil && w.maker_vgr == vgr {
+			for planes in w.dev_planes {
+				for dev in planes {
+					vg.image_destroy(vgr, dev)
+				}
+			}
+			for planes in w.reuse_planes {
+				for dev in planes {
+					vg.image_destroy(vgr, dev)
+				}
+			}
+			vg.image_maker_destroy(&w.maker)
+		}
+		delete(w.reuse_planes)
 		video.close_reader(&w.reader)
 		for b in w.buffers {
-			delete(b, w.allocator)
+			delete(b)
 		}
 		delete(w.path, w.allocator)
 		free(w, w.allocator)
@@ -156,7 +260,17 @@ clip_streams_free :: proc(streams: [CLIP_STREAMS]^Clip_Worker) {
 
 // The `Video_Source` for onimite' media.
 video_source :: proc(d: ^Video_Decoders) -> om.Video_Source {
-	return {data = d, open = vs_open, request = vs_request, release = vs_release, close = vs_close, prefetch = vs_prefetch, to_rgba = vs_to_rgba}
+	return {
+		data          = d,
+		open          = vs_open,
+		request       = vs_request,
+		release       = vs_release,
+		close         = vs_close,
+		prefetch      = vs_prefetch,
+		to_rgba       = vs_to_rgba,
+		take_images   = vs_take_images,
+		return_images = vs_return_images,
+	}
 }
 
 // One open of `clip` let go: the last stops its threads and frees it (off
@@ -176,8 +290,9 @@ vs_close :: proc(data: rawptr, clip: int) {
 	}
 	streams := d.workers[clip]
 	d.workers[clip] = {}
+	vgr := d.vgr
 	sync.mutex_unlock(&d.mutex)
-	clip_streams_free(streams)
+	clip_streams_free(streams, vgr)
 }
 
 @(private = "file")
@@ -213,7 +328,6 @@ vs_open :: proc(data: rawptr, path: string) -> (clip: int, info: om.Video_Info, 
 		preference          = .Automatic,
 		// ovg composites premultiplied, and SkSL children `.eval` it.
 		premultiplied_alpha = true,
-		format              = .Planar,
 	}
 	if e := video.open_reader(&w.reader, path, cfg); e != .None {
 		why = decode_failure(e, w.reader.error_detail)
@@ -274,10 +388,9 @@ clip_format :: proc(r: ^video.Reader, path: string, cfg: video.Reader_Config) ->
 		f.shift_x = 1
 	}
 	if v.bit_depth == 0 || v.has_alpha {
-		if frame, err := video.next_frame(r); err == .None {
-			p := frame.planar
+		if p, err := video.read_planar(r, []u8{}); err == .Output_Too_Small {
 			f.bit_depth = p.bit_depth
-			f.alpha = len(p.alpha) > 0
+			f.alpha = p.alpha_stride > 0
 			f.alpha_premultiplied = p.alpha_premultiplied
 		}
 		video.close_reader(r)
@@ -302,14 +415,40 @@ vs_to_rgba :: proc(data: rawptr, frame: om.Video_Frame, out: []u8) {
 		alpha_premultiplied = f.alpha_premultiplied,
 		chroma              = .Monochrome if f.monochrome else .YUV444 if f.shift_x == 0 else .YUV422 if f.shift_y == 0 else .YUV420,
 	}
-	for i in 0 ..< 3 {
-		p.planes[i] = frame.planes[i]
+	at := 0
+	planes := 1 if f.monochrome else 3
+	contiguous := len(frame.planes[0]) > 0
+	base := raw_data(frame.planes[0])
+	for i in 0 ..< planes {
 		w, _ := om.video_plane_size(f, frame.width, frame.height, i)
 		p.strides[i] = w * bytes
+		p.offsets[i] = at
+		n := len(frame.planes[i])
+		contiguous &&= n == 0 || uintptr(raw_data(frame.planes[i])) == uintptr(base) + uintptr(at)
+		at += n
 	}
-	p.alpha = frame.planes[3]
-	p.alpha_stride = frame.width * bytes
-	video.planar_to_rgba(p, out, premultiplied = true)
+	if len(frame.planes[3]) > 0 {
+		p.alpha_stride = frame.width * bytes
+		p.alpha_offset = at
+		n := len(frame.planes[3])
+		contiguous &&= uintptr(raw_data(frame.planes[3])) == uintptr(base) + uintptr(at)
+		at += n
+	}
+	p.size = at
+	src: []u8
+	if contiguous {
+		src = base[:at]
+	} else {
+		buf := make([]u8, at, context.temp_allocator)
+		for i in 0 ..< planes {
+			copy(buf[p.offsets[i]:], frame.planes[i])
+		}
+		if len(frame.planes[3]) > 0 {
+			copy(buf[p.alpha_offset:], frame.planes[3])
+		}
+		src = buf
+	}
+	_ = video.planar_to_rgba(p, src, out, premultiplied = true)
 }
 
 // oicut's error as the core's failure: its name and detail (static strings).
@@ -517,6 +656,51 @@ vs_release :: proc(data: rawptr, clip: int, stream: int) {
 // Whether oicut decodes `codec` natively in this build: ProRes, VP9 and AV1
 // always, H.264 and H.265 only with -define:OICUT_PATENTED=true.
 @(private = "file")
+vs_take_images :: proc(data: rawptr, clip, stream: int, vgr_raw: rawptr) -> (planes: [4]vg.Image, ok: bool) {
+	vgr := (^vg.Renderer)(vgr_raw)
+	if vgr == nil {
+		return
+	}
+	w := worker_of((^Video_Decoders)(data), clip, stream)
+	if w == nil {
+		return
+	}
+	sync.mutex_lock(&w.mutex)
+	defer sync.mutex_unlock(&w.mutex)
+	s := w.leased
+	if s < 0 || w.maker_vgr != vgr || w.dev_gen[s] != w.maker_gen || w.dev_planes[s][0].info.width == 0 {
+		return
+	}
+	planes = w.dev_planes[s]
+	w.dev_planes[s] = {}
+	w.dev_gen[s] = 0
+	return planes, true
+}
+
+@(private = "file")
+vs_return_images :: proc(data: rawptr, clip, stream: int, vgr_raw: rawptr, planes: [4]vg.Image) {
+	vgr := (^vg.Renderer)(vgr_raw)
+	w := worker_of((^Video_Decoders)(data), clip, stream)
+	if w != nil {
+		sync.mutex_lock(&w.mutex)
+		keep := vgr != nil && w.maker_vgr == vgr
+		if keep {
+			context.allocator = w.allocator
+			append(&w.reuse_planes, planes)
+		}
+		sync.mutex_unlock(&w.mutex)
+		if keep {
+			return
+		}
+	}
+	if vgr != nil {
+		for dev in planes {
+			vg.image_destroy(vgr, dev)
+		}
+	}
+}
+
+@(private = "file")
 native_decodes :: proc "contextless" (codec: video.Video_Codec) -> bool {
 	switch codec {
 	case .H264:
@@ -568,6 +752,11 @@ worker_run :: proc(w: ^Clip_Worker) {
 			for k in 0 ..< CLIP_RING_SLOTS {
 				if w.state[k] == .Ready {
 					w.state[k] = .Empty
+					if w.dev_gen[k] == w.maker_gen && w.dev_planes[k][0].info.width > 0 {
+						append(&w.reuse_planes, w.dev_planes[k])
+						w.dev_planes[k] = {}
+						w.dev_gen[k] = 0
+					}
 				}
 			}
 			w.eos = false
@@ -583,15 +772,16 @@ worker_run :: proc(w: ^Clip_Worker) {
 		}
 
 		// Decode without the lock.
-		frame: video.Frame
+		p: video.Planar
 		err: video.Error
 		if seek {
-			frame, err = video.frame_at(&w.reader, target)
+			p, err = video.read_planar_at(&w.reader, target, &w.buffers[slot])
 		} else {
-			frame, err = video.next_frame(&w.reader)
+			p, err = video.read_planar(&w.reader, &w.buffers[slot])
 		}
 		if err == .None {
-			slot_fill(w, slot, frame.planar)
+			slot_planes(w, slot, p)
+			worker_make_slot_images(w, slot, p, gen)
 		}
 
 		sync.mutex_lock(&w.mutex)
@@ -619,25 +809,25 @@ worker_run :: proc(w: ^Clip_Worker) {
 		case:
 			// The previous frame ends where this one starts.
 			for k in 0 ..< CLIP_RING_SLOTS {
-				if w.state[k] != .Empty && w.index[k] == frame.index - 1 {
-					w.end[k] = frame.time
+				if w.state[k] != .Empty && w.index[k] == p.index - 1 {
+					w.end[k] = p.time
 					w.final[k] = true
 				}
 			}
 			w.seeking = false
 			w.state[slot] = .Ready
 			w.final[slot] = false
-			w.time[slot] = frame.time
+			w.time[slot] = p.time
 			if seek {
 				// The frame a seek lands on is the one on screen at the target,
 				// even when the target precedes its timestamp (before the first
 				// frame, or rounding to the nearest tick).
-				w.time[slot] = min(frame.time, target)
+				w.time[slot] = min(p.time, target)
 			}
-			w.end[slot] = (max(frame.time, target) if seek else frame.time) + w.frame_dur
-			w.index[slot] = frame.index
-			w.seconds[slot] = frame.time
-			if w.chunk && frame.time > w.chunk_hi {
+			w.end[slot] = (max(p.time, target) if seek else p.time) + w.frame_dur
+			w.index[slot] = p.index
+			w.seconds[slot] = p.time
+			if w.chunk && p.time > w.chunk_hi {
 				// one frame past the chunk: its last frame's end is known
 				w.chunk_done = true
 			}
@@ -669,23 +859,114 @@ free_slot :: proc(w: ^Clip_Worker) -> int {
 	return oldest
 }
 
-// Copies a frame's planes into slot `slot` (its buffer made on its first
-// frame: every frame of a clip has the same size).
+// Points slot `slot`'s plane slices into its own buffer after a read_planar.
 @(private = "file")
-slot_fill :: proc(w: ^Clip_Worker, slot: int, p: video.Planar) {
-	sources := [4][]u8{p.planes[0], p.planes[1], p.planes[2], p.alpha}
-	size := 0
-	for s in sources {
-		size += len(s)
+slot_planes :: proc(w: ^Clip_Worker, slot: int, p: video.Planar) {
+	buf := w.buffers[slot][:]
+	sh := 2 if p.chroma == .YUV420 else 1
+	ch := (p.height + sh - 1) / sh
+	w.planes[slot][0] = buf[p.offsets[0]:][:p.strides[0] * p.height]
+	w.planes[slot][1] = buf[p.offsets[1]:][:p.strides[1] * ch] if p.strides[1] > 0 else nil
+	w.planes[slot][2] = buf[p.offsets[2]:][:p.strides[2] * ch] if p.strides[2] > 0 else nil
+	w.planes[slot][3] = buf[p.alpha_offset:][:p.alpha_stride * p.height] if p.alpha_stride > 0 else nil
+}
+
+// Uploads decoded slot planes on this worker thread when `w.owner` is bound
+// to a GPU `vg.Renderer`.
+@(private = "file")
+worker_make_slot_images :: proc(w: ^Clip_Worker, slot: int, p: video.Planar, gen: u64) {
+	d := w.owner
+	sync.mutex_lock(&d.mutex)
+	vgr := d.vgr
+	vgr_gen := d.vgr_gen
+	active := vgr != nil && d.vgr_is_gpu
+	abort := false
+	if active {
+		sync.mutex_lock(&w.mutex)
+		abort = w.generation != gen || w.stop
+		if !abort {
+			w.making = true
+		}
+		sync.mutex_unlock(&w.mutex)
 	}
-	if len(w.buffers[slot]) != size {
-		delete(w.buffers[slot])
-		w.buffers[slot] = make([]u8, size)
+	sync.mutex_unlock(&d.mutex)
+	if !active || abort {
+		return
 	}
-	at := 0
-	for s, i in sources {
-		w.planes[slot][i] = w.buffers[slot][at:][:len(s)]
-		copy(w.planes[slot][i], s)
-		at += len(s)
+
+	finish := proc(w: ^Clip_Worker) {
+		sync.mutex_lock(&w.mutex)
+		w.making = false
+		sync.cond_broadcast(&w.made_cond)
+		sync.mutex_unlock(&w.mutex)
 	}
+
+	if w.maker_vgr != vgr || w.maker_gen != vgr_gen {
+		if vg.image_maker_init(&w.maker, vgr, w.allocator) != nil {
+			finish(w)
+			return
+		}
+		w.maker_vgr = vgr
+		w.maker_gen = vgr_gen
+	}
+
+	reuse: [4]vg.Image
+	sync.mutex_lock(&w.mutex)
+	if w.dev_gen[slot] == vgr_gen && w.dev_planes[slot][0].info.width > 0 {
+		reuse = w.dev_planes[slot]
+		w.dev_planes[slot] = {}
+		w.dev_gen[slot] = 0
+	} else if len(w.reuse_planes) > 0 {
+		reuse = pop(&w.reuse_planes)
+	}
+	sync.mutex_unlock(&w.mutex)
+
+	sources: [4]vg.Image_Source
+	for i in 0 ..< 4 {
+		pw, ph := om.video_plane_size(w.format, p.width, p.height, i)
+		if pw == 0 || len(w.planes[slot][i]) == 0 {
+			continue
+		}
+		if w.format.wide {
+			sources[i] = vg.image_source_gray16(w.planes[slot][i], u32(pw), u32(ph))
+		} else {
+			sources[i] = vg.image_source_gray(w.planes[slot][i], u32(pw), u32(ph))
+		}
+	}
+
+	made: [4]vg.Image
+	ok := true
+	for i in 0 ..< 4 {
+		if sources[i].format == {} {
+			continue
+		}
+		dev, err := vg.make_image(&w.maker, sources[i], {}, reuse[i])
+		reuse[i] = {}
+		if err != nil {
+			ok = false
+		} else {
+			made[i] = dev
+		}
+	}
+
+	sync.mutex_lock(&w.mutex)
+	if ok {
+		w.dev_planes[slot] = made
+		w.dev_gen[slot] = vgr_gen
+	} else {
+		// Stash any partially created images in `reuse_planes` so unbind/later
+		// uploads reclaim them on the render thread instead of leaking.
+		any := false
+		for dev in made {
+			if dev.info.width > 0 {
+				any = true
+			}
+		}
+		if any {
+			append(&w.reuse_planes, made)
+		}
+	}
+	w.making = false
+	sync.cond_broadcast(&w.made_cond)
+	sync.mutex_unlock(&w.mutex)
 }

@@ -3,13 +3,14 @@ package onimite
 import "core:container/lru"
 import "core:fmt"
 import "core:hash"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 import "base:runtime"
-import "core:thread"
+import work "deps:oplat/work"
 import vg "deps:ovg"
 import vglottie "deps:ovg/lottie"
 import vgsvg "deps:ovg/svg"
@@ -447,7 +448,7 @@ media_image_release :: proc(m: ^Media, img: ^Media_Image) {
 // (frames still being built or played). With the default no frame is in flight: nothing
 // is spared and the pins are dropped. Call between frames. The texture keys
 // of the evicted images (`key` and `key | 1`) are appended to `evicted`,
-// for keyed textures the caller frees (`vg.renderer_release`).
+// for keyed textures the caller frees (`image_hub_evict` / `vg.image_destroy`).
 media_evict :: proc(m: ^Media, keep_from := max(int), evicted: ^[dynamic]u64 = nil) {
 	c := m.cache
 	sync.guard(&c.lock)
@@ -710,9 +711,9 @@ put_audio_locked :: proc(m: ^Media, name: string, clip: Audio_Clip) {
 // Touches only `m` (and the thread-safe video source), so it can run on a
 // loader thread for a Media no other thread uses, handed over when done.
 // Images only read their size here and decode on first use
-// (`media_image`); audio, SVG and Lottie files decode as tasks on `pool`
-// (borrowed; nil decodes here) and are added in directory order.
-media_load_dir :: proc(m: ^Media, dir: string, pool: ^thread.Pool = nil) -> Error {
+// (`media_image`); audio, SVG and Lottie files decode on `lanes` lanes
+// (1: here) and are added in directory order.
+media_load_dir :: proc(m: ^Media, dir: string, lanes := 1) -> Error {
 	// A file in place of a directory is the media alone (a video file
 	// previewed or rendered as itself): its folder's other files stay unread.
 	dir, only := dir, ""
@@ -733,7 +734,7 @@ media_load_dir :: proc(m: ^Media, dir: string, pool: ^thread.Pool = nil) -> Erro
 	clear(&m.problems)
 	jobs := make([dynamic]Decode_Job)
 	defer {
-		decode_jobs(m, jobs[:], pool)
+		decode_jobs(m, jobs[:], lanes)
 		delete(jobs)
 	}
 	for fi in infos {
@@ -819,10 +820,19 @@ Decode_Job :: struct {
 	captions:   Captions,
 }
 
+@(private)
+Decode_Batch :: struct {
+	jobs:      []Decode_Job,
+	allocator: mem.Allocator,
+	// The next job a lane claims (atomic): files differ in size.
+	next:      int,
+}
+
 // Adds the decoded files to `m` in order.
 @(private)
-decode_jobs :: proc(m: ^Media, jobs: []Decode_Job, pool: ^thread.Pool) {
-	pool_run(pool, jobs, decode_task, context.allocator)
+decode_jobs :: proc(m: ^Media, jobs: []Decode_Job, lanes: int) {
+	batch := Decode_Batch{jobs = jobs, allocator = context.allocator}
+	work.run_lanes(clamp(lanes, 1, max(len(jobs), 1)), decode_lane, &batch)
 	for &j in jobs {
 		if !j.ok {
 			switch {
@@ -846,32 +856,46 @@ decode_jobs :: proc(m: ^Media, jobs: []Decode_Job, pool: ^thread.Pool) {
 	}
 }
 
-// Reads and decodes one file into its job row. Results use the task's
-// allocator; scratch is scoped to the task.
+// Reads and decodes the batch's files, claimed one at a time, each by one
+// lane alone (its decoders' lane code runs on it only). Results use the
+// batch's allocator.
 @(private)
-decode_task :: proc(task: thread.Task) {
+decode_lane :: proc(data: rawptr) {
+	batch := (^Decode_Batch)(data)
+	context.allocator = batch.allocator
+	work.lane_alone()
+	for !work.stopped() {
+		i := sync.atomic_add(&batch.next, 1)
+		if i >= len(batch.jobs) {
+			break
+		}
+		decode_file(&batch.jobs[i])
+	}
+}
+
+// Reads and decodes one file; its scratch is scoped to it.
+@(private = "file")
+decode_file :: proc(j: ^Decode_Job) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	context.allocator = task.allocator
-	j := (^Decode_Job)(task.data)
-	data, err := os.read_entire_file(j.path, context.temp_allocator)
+	data_bytes, err := os.read_entire_file(j.path, context.temp_allocator)
 	if err != nil {
 		j.read = err
 		return
 	}
-	if j.kind == .Lottie && !vglottie.sniff(data) {
+	if j.kind == .Lottie && !vglottie.sniff(data_bytes) {
 		j.kind = .Captions
 	}
 	#partial switch j.kind {
 	case .Audio, .Video:
-		j.clip, j.ok = audio_decode(data)
+		j.clip, j.ok = audio_decode(data_bytes)
 	case .Svg:
-		err: vgsvg.Error
-		j.svg_asset, err = svg_asset_make(data, j.media.dir, &j.media.fonts)
-		j.ok = err == nil
+		svg_err: vgsvg.Error
+		j.svg_asset, svg_err = svg_asset_make(data_bytes, j.media.dir, &j.media.fonts)
+		j.ok = svg_err == nil
 	case .Lottie:
-		j.lottie_doc, j.ok = lottie_parse_media(data, j.media.dir)
+		j.lottie_doc, j.ok = lottie_parse_media(data_bytes, j.media.dir)
 	case .Captions:
-		j.captions, j.ok = captions_parse_json(string(data))
+		j.captions, j.ok = captions_parse_json(string(data_bytes))
 	}
 }
 

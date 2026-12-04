@@ -20,7 +20,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:time"
-import common "deps:oicut/common"
+import work "deps:oplat/work"
 import "deps:ottis/assets"
 import "deps:ottis/pocket"
 
@@ -349,12 +349,26 @@ Request :: struct {
 
 // Speaks each request into the line or failure at its index (the first
 // call downloads ottis's files if needed, progress to the log, and loads
-// the engine): the lines spread over `pool` (nil: in order here), each the
-// same on any pool. A line's memory is the caller's (context.allocator,
-// thread-safe when there is a pool); failures' strings are in temp memory.
-synthesize :: proc(requests: []Request, lines: []Line, failures: []Failure, pool: ^common.Work_Pool = nil) {
+// the engine): the lines spread over `lanes` lanes (1: in order here), each
+// the same at any lane count. A line's memory is the caller's
+// (context.allocator, thread-safe with more than one lane); failures'
+// strings are in temp memory. A stop seen as it starts (work.stopped)
+// marks every line `.Stopped`.
+synthesize :: proc(requests: []Request, lines: []Line, failures: []Failure, lanes := 1) {
 	assert(len(lines) == len(requests) && len(failures) == len(requests))
+	if work.stopped() {
+		for &f in failures {
+			f = {code = .Stopped}
+		}
+		return
+	}
 	sync.guard(&tts.lock)
+	if work.stopped() {
+		for &f in failures {
+			f = {code = .Stopped}
+		}
+		return
+	}
 	began := time.tick_now()
 	if !tts.tried {
 		tts.tried = true
@@ -390,22 +404,53 @@ synthesize :: proc(requests: []Request, lines: []Line, failures: []Failure, pool
 		append(&of, i)
 	}
 	results := make([]pocket.Result, len(jobs), context.temp_allocator)
-	pocket.synthesize_batch(&tts.engine, pool, jobs[:], results, context.allocator)
-	audio: f64
+	Batch :: struct {
+		jobs:      []pocket.Job,
+		results:   []pocket.Result,
+		allocator: mem.Allocator,
+	}
+	batch := Batch{jobs[:], results, context.allocator}
+	if lanes <= 1 {
+		// here, under the caller's stop
+		pocket.synthesize_batch(&tts.engine, batch.jobs, batch.results, batch.allocator)
+	} else {
+		work.run_lanes(lanes, proc(data: rawptr) {
+			b := (^Batch)(data)
+			pocket.synthesize_batch(&tts.engine, b.jobs, b.results, b.allocator)
+		}, &batch)
+	}
+	audio := finish_batch(requests, of[:], results, lines, failures)
+	if tts.debug && len(jobs) > 0 {
+		ms := time.duration_milliseconds(time.tick_since(began))
+		log(fmt.tprintf("say: %d lines, %.2f s of speech in %.0f ms (%.1fx real time)", len(jobs), audio, ms, audio * 1000 / max(ms, 1)))
+	}
+}
+
+// Collects batch results from `pocket.synthesize_batch`. Must be called with
+// `tts.lock` held. `ottis`'s `synthesize_batch` keeps its signature (no
+// `stopped` return) and sets `res.err` without audio on lines a stopped job
+// never ran, so `stopped` is checked first to mark unrun lines `.Stopped`
+// without recording them in `tts.failed`.
+@(private)
+finish_batch :: proc(requests: []Request, of: []int, results: []pocket.Result, lines: []Line, failures: []Failure) -> (audio: f64) {
+	stopped := work.stopped()
 	for &res, k in results {
 		i := of[k]
-		if res.err != nil {
-			fail(failures, i, requests[i], {code = .Synthesize, detail = fmt.tprintf("%s", res.err.?)})
+		if stopped && len(res.audio) == 0 {
+			failures[i] = {code = .Stopped}
+		} else if !stopped && res.err != nil {
+			f := Failure{code = .Synthesize, detail = fmt.tprintf("%s", res.err.?)}
+			note_failure(line_key(requests[i].text, requests[i].options), f)
+			failures[i] = failure_clone(f, context.temp_allocator)
+		} else if res.err != nil || len(res.audio) == 0 || res.sample_rate == 0 {
+			failures[i] = {code = .Stopped}
 		} else {
 			audio += f64(len(res.audio)) / f64(max(res.sample_rate, 1))
 			lines[i] = from_result(&res)
 		}
 		pocket.result_destroy(&res)
 	}
-	if tts.debug && len(jobs) > 0 {
-		ms := time.duration_milliseconds(time.tick_since(began))
-		log(fmt.tprintf("say: %d lines, %.2f s of speech in %.0f ms (%.1fx real time)", len(jobs), audio, ms, audio * 1000 / max(ms, 1)))
-	}
+	return audio
 }
 
 // What the engine keeps (the engine, voices, failures) belongs to no caller:

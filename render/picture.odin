@@ -33,6 +33,7 @@ Picture_Op :: struct {
 		Write,
 		Free,
 	},
+	premultiplied: bool,
 	// Make: 0, 0 and its size; Write: x, y, width, height.
 	rect:  [4]u32,
 	// Write: where its pixels (rect's, tightly packed RGBA8) start in the
@@ -57,12 +58,19 @@ Pictures :: struct {
 	// Texture pictures made so far (atomic): the next one's serial.
 	serials:   u64,
 	// The window's thread's: the rows taken from the queue (the two swap
-	// each frame), the images by key - 1, and the keys let go of this frame,
-	// whose images go once it is shown.
-	run_ops:   [dynamic]Picture_Op,
-	run_bytes: [dynamic]u8,
-	images:    [dynamic]vg.Image_Id,
-	freeing:   [dynamic]u32,
+	// each frame), the images and reusable backings by key - 1, and the keys
+	// let go of this frame, whose images go once it is shown.
+	run_ops:     [dynamic]Picture_Op,
+	run_bytes:   [dynamic]u8,
+	images:      [dynamic]vg.Image,
+	pixels:      [dynamic][]u8,
+	sizes:       [dynamic][2]u32,
+	flags:       [dynamic]vg.Image_Flags,
+	dirty:       [dynamic]bool,
+	reuse:       [dynamic]vg.Image,
+	maker:       vg.Image_Maker,
+	maker_ready: bool,
+	freeing:     [dynamic]u32,
 }
 
 // A texture upload's recorder and staging memory, taken in turn: one is
@@ -86,6 +94,25 @@ Picture_Retired :: struct {
 	after:   gpu.Timeline,
 }
 
+pictures_release :: proc(ps: ^Pictures, vgr: ^vg.Renderer) {
+	if ps.maker_ready {
+		vg.image_maker_destroy(&ps.maker)
+		ps.maker_ready = false
+	}
+	if vgr != nil {
+		for &id in ps.images {
+			if vg.image_valid(id) {
+				vg.image_destroy(vgr, id)
+				id = {}
+			}
+		}
+		for &dev in ps.reuse {
+			vg.image_destroy(vgr, dev)
+			dev = {}
+		}
+	}
+}
+
 pictures_destroy :: proc(ps: ^Pictures) {
 	if d := ps.device; d != nil {
 		_ = gpu.wait(d, gpu.submitted(d))
@@ -95,6 +122,9 @@ pictures_destroy :: proc(ps: ^Pictures) {
 			if u.ready do gpu.recorder_destroy(&u.recorder)
 		}
 	}
+	for buf in ps.pixels {
+		delete(buf)
+	}
 	delete(ps.retired)
 	delete(ps.ops)
 	delete(ps.bytes)
@@ -102,13 +132,18 @@ pictures_destroy :: proc(ps: ^Pictures) {
 	delete(ps.run_ops)
 	delete(ps.run_bytes)
 	delete(ps.images)
+	delete(ps.pixels)
+	delete(ps.sizes)
+	delete(ps.flags)
+	delete(ps.dirty)
+	delete(ps.reuse)
 	delete(ps.freeing)
 }
 
 // A picture `size` big, for any thread: a texture on the device (`target`:
 // one a GPU canvas draws into), else a software picture, written before the
 // window draws it. Zero when the device has no texture to give.
-picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false) -> Picture {
+picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false, premultiplied := false) -> Picture {
 	if ps.device != nil {
 		usage := gpu.Texture_Usage{.Sampled}
 		if target do usage += {.Color_Target}
@@ -137,7 +172,7 @@ picture_make :: proc(ps: ^Pictures, size: [2]u32, target := false) -> Picture {
 		ps.keys += 1
 		key = ps.keys
 	}
-	append(&ps.ops, Picture_Op{key = key, kind = .Make, rect = {0, 0, size.x, size.y}})
+	append(&ps.ops, Picture_Op{key = key, kind = .Make, premultiplied = premultiplied, rect = {0, 0, size.x, size.y}})
 	return {key = key, size = size}
 }
 
@@ -215,9 +250,8 @@ picture_retire :: proc(ps: ^Pictures, p: Picture) {
 
 // The window's thread, before it draws (after taking what the other threads
 // published with their pictures, which they wrote first): the software
-// pictures' rows queued so far, in order, on canvas `c`, whose renderer
-// `vgr` takes the pixels (one copy: a new image is applied first).
-pictures_run :: proc(ps: ^Pictures, vgr: ^vg.Renderer, c: ^vg.Canvas) {
+// pictures' rows queued so far, in order, uploaded as device images on `vgr`.
+pictures_run :: proc(ps: ^Pictures, vgr: ^vg.Renderer) {
 	if ps.device != nil {
 		return
 	}
@@ -225,33 +259,77 @@ pictures_run :: proc(ps: ^Pictures, vgr: ^vg.Renderer, c: ^vg.Canvas) {
 	ps.ops, ps.run_ops = ps.run_ops, ps.ops
 	ps.bytes, ps.run_bytes = ps.run_bytes, ps.bytes
 	sync.mutex_unlock(&ps.mutex)
-	applied := true
 	for op in ps.run_ops {
 		k := int(op.key) - 1
 		switch op.kind {
 		case .Make:
-			if k >= len(ps.images) do resize(&ps.images, k + 1)
-			ps.images[k], _ = vg.create_image_empty(c, op.rect[2], op.rect[3], .RGBA8)
-			applied = false
-		case .Write:
-			if !applied {
-				_ = vg.renderer_apply_canvas(vgr, c)
-				applied = true
+			if k >= len(ps.images) {
+				n := k + 1
+				resize(&ps.images, n)
+				resize(&ps.pixels, n)
+				resize(&ps.sizes, n)
+				resize(&ps.flags, n)
+				resize(&ps.dirty, n)
+				resize(&ps.reuse, n)
 			}
+			delete(ps.pixels[k])
 			w, h := op.rect[2], op.rect[3]
-			_ = vg.renderer_update_image(vgr, ps.images[k], vg.image_source_rgba(ps.run_bytes[op.bytes:][:int(w * h * 4)], w, h), op.rect[0], op.rect[1])
+			ps.pixels[k] = make([]u8, int(w * h * 4))
+			ps.sizes[k] = {w, h}
+			ps.flags[k] = {.Premultiplied} if op.premultiplied else {}
+			ps.dirty[k] = true
+		case .Write:
+			if k < len(ps.pixels) && ps.pixels[k] != nil {
+				sx, sy, sw, sh := int(op.rect[0]), int(op.rect[1]), int(op.rect[2]), int(op.rect[3])
+				dw := int(ps.sizes[k].x)
+				row := sw * 4
+				for r in 0 ..< sh {
+					dst_at := ((sy + r) * dw + sx) * 4
+					src_at := op.bytes + r * row
+					if dst_at >= 0 && dst_at + row <= len(ps.pixels[k]) && src_at + row <= len(ps.run_bytes) {
+						copy(ps.pixels[k][dst_at:][:row], ps.run_bytes[src_at:][:row])
+					}
+				}
+				ps.dirty[k] = true
+			}
 		case .Free:
 			append(&ps.freeing, op.key)
 		}
 	}
 	clear(&ps.run_ops)
 	clear(&ps.run_bytes)
+
+	for is_dirty, k in ps.dirty {
+		if !is_dirty || ps.pixels[k] == nil {
+			continue
+		}
+		ps.dirty[k] = false
+		if !ps.maker_ready {
+			if vg.image_maker_init(&ps.maker, vgr) != nil {
+				continue
+			}
+			ps.maker_ready = true
+		}
+		sz := ps.sizes[k]
+		reuse := ps.reuse[k]
+		ps.reuse[k] = {}
+		dev, err := vg.make_image(&ps.maker, vg.image_source_rgba(ps.pixels[k], sz.x, sz.y), ps.flags[k], reuse)
+		if err != nil {
+			continue
+		}
+		// The last image is drawn by a frame already submitted: the next
+		// one's backing.
+		if old := ps.images[k]; vg.image_valid(old) {
+			ps.reuse[k] = vg.image_reusable(vgr, old)
+		}
+		ps.images[k] = dev
+	}
 }
 
 // The window's thread, once the frame is shown: the textures let go of
 // whose work is done, and the images of the software pictures let go of,
 // go, and their keys back to the other threads.
-pictures_after_frame :: proc(ps: ^Pictures, c: ^vg.Canvas) {
+pictures_after_frame :: proc(ps: ^Pictures, vgr: ^vg.Renderer) {
 	if d := ps.device; d != nil {
 		sync.guard(&ps.mutex)
 		kept := 0
@@ -269,8 +347,13 @@ pictures_after_frame :: proc(ps: ^Pictures, c: ^vg.Canvas) {
 		return
 	}
 	for key in ps.freeing {
-		vg.delete_image(c, ps.images[key - 1])
-		ps.images[key - 1] = {}
+		k := int(key) - 1
+		if k >= 0 && k < len(ps.images) {
+			vg.image_destroy(vgr, ps.images[k])
+			vg.image_destroy(vgr, ps.reuse[k])
+			delete(ps.pixels[k])
+			ps.images[k], ps.reuse[k], ps.pixels[k], ps.sizes[k], ps.flags[k], ps.dirty[k] = {}, {}, nil, {}, {}, false
+		}
 	}
 	sync.guard(&ps.mutex)
 	append(&ps.free_keys, ..ps.freeing[:])

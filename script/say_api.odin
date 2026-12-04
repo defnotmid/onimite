@@ -9,7 +9,6 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import common "deps:oicut/common"
 import om "../onimite"
 import "../speech"
 import lua "vendor:lua/5.4"
@@ -124,7 +123,7 @@ say_made_clear :: proc(s: ^Script) {
 }
 
 // Between a load's passes: the lines its first pass missed, synthesized
-// together on the background pool and stored; the second pass reads them
+// together on the load's lanes and stored; the second pass reads them
 // (say_made), and a line that failed gets its stand-in and error there.
 @(private)
 say_synthesize :: proc(s: ^Script) {
@@ -137,15 +136,16 @@ say_synthesize :: proc(s: ^Script) {
 	}
 	lines := make([]speech.Line, n, context.temp_allocator)
 	fails := make([]speech.Failure, n, context.temp_allocator)
-	// the media's background pool, where its songs render
-	work: om.Pool_Work
-	om.pool_work_init(&work, s.media.music.pool if s.media != nil && s.media.music != nil else nil)
-	defer om.pool_work_destroy(&work)
-	speech.synthesize(requests, lines, fails, &work.work_pool)
+	lanes := s.lanes
+	if lanes <= 1 && s.media != nil && s.media.music != nil {
+		lanes = s.media.music.lanes
+	}
+	speech.synthesize(requests, lines, fails, lanes)
 	s.spoke = true
 	dir, has_dir := speech.store_dir()
 	for x, i in s.say_misses {
-		if fails[i].code != .None {
+		if fails[i].code != .None || !lines[i].ready {
+			speech.line_destroy(&lines[i])
 			continue // known to speech now: the second pass gives the stand-in
 		}
 		kept := speech.store_write(dir, x.key, lines[i]) if has_dir else speech.Failure{code = .No_Store_Dir}
@@ -241,12 +241,18 @@ l_say :: proc "c" (L: ^lua.State) -> c.int {
 			speech.log(fmt.tprintf("say(%s): synthesizing the line", name))
 			lines: [1]speech.Line
 			fails: [1]speech.Failure
-			speech.synthesize({{text, o}}, lines[:], fails[:])
+			lanes := s.lanes
+			if lanes <= 1 && m != nil && m.music != nil {
+				lanes = m.music.lanes
+			}
+			speech.synthesize({{text, o}}, lines[:], fails[:], lanes)
 			l, why = lines[0], fails[0]
-			have = why.code == .None
+			have = why.code == .None && l.ready
 			s.spoke = true
 			if have {
 				kept = speech.store_write(dir, k, l) if has_dir else speech.Failure{code = .No_Store_Dir}
+			} else {
+				speech.line_destroy(&l)
 			}
 		}
 		if have && kept.code != .None {

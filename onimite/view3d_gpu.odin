@@ -7,6 +7,7 @@ import o3d_gpu "deps:o3d/oplatgpu"
 import vg "deps:ovg"
 import vggpu "deps:ovg/gpu"
 import gpu "deps:oplat/gpu"
+import work "deps:oplat/work"
 
 // What custom materials compile to besides the CPU's code: this OS's GPU
 // shaders (SPIR-V, or MSL on macOS), always, so a shader compiled while a
@@ -57,9 +58,8 @@ view3d_gpu_destroy :: proc(g: ^View3d_Gpu) {
 	g^ = {}
 }
 
-// Prepares the frame's jobs for the rows that record them
-// (`view3d_job_run`): o3d makes
-// and uploads what they draw. The tables stay read-locked until
+// Prepares the frame's jobs for their GPU runs (`view3d_gpu_run`): o3d
+// makes and uploads what they draw. The tables stay read-locked until
 // `view3d_gpu_done`, after the frame is drawn (`locked`: false when the
 // GPU can't render).
 view3d_gpu_prepare :: proc(g: ^View3d_Gpu, v: ^View3d_Media, jobs: []^View3d_Job) -> (err: o3d.Error, locked: bool) {
@@ -95,81 +95,130 @@ view3d_gpu_done :: proc(v: ^View3d_Media, jobs: []^View3d_Job) -> (err: o3d.Erro
 	return
 }
 
-// A canvas row's work (vg.run_external): records the job's render into its
-// image on the frame's recorder, its video maps bound to the frames made by
-// the rows before it, in `images` (the canvas's or the player's). ovg puts
-// barriers before and after the row, which order the frames it samples
-// and the layer's image, written by a copy, before the draws that read it.
-// Once per prepare (a frame drawn again keeps what it drew).
-view3d_job_run :: proc(user: rawptr, recorder: rawptr, images: ^vg.Image_Store) {
-	job := (^View3d_Job)(user)
-	if recorder == nil {
-		view3d_job_run_software(job, images)
-		return
-	}
-	if !job.prepared {
-		return
-	}
-	job.prepared = false
-	g, v := job.gpu, job.media
-	r := (^gpu.Recorder)(recorder)
-	target := vggpu.image_store_texture(images, job.image)
-	if target == 0 {
-		return
-	}
-	for b in job.videos {
-		if frame := vggpu.image_store_texture(images, b.image); frame != 0 {
-			o3d_gpu.texture_set_external(&g.renderer, &v.textures, b.texture, frame)
+// What a 3D run's barriers order: ovg's draws and copies and o3d's
+// passes, either side.
+@(private = "file")
+VIEW3D_STAGES :: gpu.Stages{.Color_Output, .Fragment, .Compute, .Copy}
+
+// Records the prepared jobs of frame `level` into `rec` (the host's
+// recorder the frame that shows them goes into), or, nil, into the GPU's
+// own, submitted: each into its image, its external textures bound to its
+// video maps' and labels' images. A barrier before orders the content
+// frame that drew what they sample (submitted before); one after orders
+// what they write before the draws that read it, in `rec` or a later
+// submit.
+view3d_gpu_run :: proc(g: ^View3d_Gpu, jobs: []^View3d_Job, level: int, rec: ^gpu.Recorder) {
+	found := false
+	for job in jobs {
+		if job.level == level && job.prepared {
+			found = true
 		}
 	}
-	job.err = o3d_gpu.record(&g.renderer, g.jobs[job.slot], target, r)
-	if job.err == nil && vg.image_id_valid(job.depth_image) {
-		if depth := vggpu.image_store_texture(images, job.depth_image); depth != 0 {
-			job.err = o3d_gpu.record_depth_into(&g.renderer, g.jobs[job.slot], depth, job.far, r)
+	if !found {
+		return
+	}
+	r := rec
+	if r == nil {
+		// Its last submit is done before it records again.
+		_ = gpu.wait(g.device, g.recorder.point)
+		r = &g.recorder
+		gpu.begin(r)
+	}
+	gpu.barrier(r, VIEW3D_STAGES, VIEW3D_STAGES)
+	for job in jobs {
+		if job.level != level || !job.prepared {
+			continue
+		}
+		job.prepared = false
+		v := job.media
+		target := image_texture(job.image)
+		if target == 0 {
+			continue
+		}
+		for b in job.videos {
+			if t := image_texture(b.image); t != 0 {
+				o3d_gpu.texture_set_external(&g.renderer, &v.textures, b.texture, t)
+			}
+		}
+		job.err = o3d_gpu.record(&g.renderer, g.jobs[job.slot], target, r)
+		if job.err == nil && vg.image_valid(job.depth_image) {
+			if depth := image_texture(job.depth_image); depth != 0 {
+				job.err = o3d_gpu.record_depth_into(&g.renderer, g.jobs[job.slot], depth, job.far, r)
+			}
+		}
+		for b in job.videos {
+			o3d_gpu.texture_set_external(&g.renderer, &v.textures, b.texture, 0)
 		}
 	}
-	for b in job.videos {
-		o3d_gpu.texture_set_external(&g.renderer, &v.textures, b.texture, 0)
+	gpu.barrier(r, VIEW3D_STAGES, VIEW3D_STAGES)
+	if rec == nil {
+		_ = gpu.submit(r)
 	}
 }
 
-
-// The CPU's turn at the job's row: the images it samples are drawn by now;
-// it renders into the layer's image, and its depth image when a shader
-// reads it. It reads the tables, which builders may add to meanwhile, under
-// their shared lock, held only here: o3d's CPU render waits only for its
-// own tasks, while a wider hold (the whole flush or play) could wait for a
-// pool task that is a builder wanting the lock exclusively.
-@(private)
-view3d_job_run_software :: proc(job: ^View3d_Job, images: ^vg.Image_Store) {
-	if job.software == nil {
-		return
+// The texture of a GPU backend's image (0: none).
+@(private = "file")
+image_texture :: proc "contextless" (img: vg.Image) -> gpu.Texture {
+	#partial switch img.backing.kind {
+	case .Texture, .Host_Texture:
+		return gpu.Texture(img.backing.handle)
 	}
+	return 0
+}
+
+// Renders the jobs of frame `level` on the CPU, each into its image, with
+// `sw`. Lane code: every lane calls it with the same arguments, and o3d's
+// renders share the lanes.
+view3d_software_run :: proc(sw: ^o3d.Software, jobs: []^View3d_Job, level: int, slots: []vg.Image) {
+	for job in jobs {
+		if job.level == level {
+			view3d_job_run_software(job, sw, slots)
+		}
+	}
+}
+
+// Renders `job` into its image, and its depth image when a shader reads
+// it, its external textures bound to its images' texels (a slot image:
+// the one `slots` holds there). It reads the tables, which builders may
+// add to meanwhile, under their shared lock, held only here. Lane code;
+// lane 0 binds the textures and writes the depth image.
+@(private = "file")
+view3d_job_run_software :: proc(job: ^View3d_Job, sw: ^o3d.Software, slots: []vg.Image) {
+	lane, _ := work.lane_here()
 	sync.shared_lock(&job.media.lock)
 	defer sync.shared_unlock(&job.media.lock)
-	pixels_of :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> []u8 {
-		e, ok := vg.image_store_get(images, id)
-		return e.image.pixels if ok else nil
+	resolve :: proc(img: vg.Image, slots: []vg.Image) -> vg.Image {
+		if img.backing.kind == .Slot {
+			i := int(img.backing.handle)
+			return slots[i] if i < len(slots) else {}
+		}
+		return img
 	}
-	v, sw := job.media, job.software
-	for b in job.videos {
-		if px := pixels_of(images, b.image); px != nil {
-			if info, ok := vg.image_store_info(images, b.image); ok {
-				o3d.software_set_external(sw, b.texture, px, int(info.width), int(info.height), halves = info.format == .RGBA16F)
+	v := job.media
+	if lane == 0 {
+		for b in job.videos {
+			img := resolve(b.image, slots)
+			if px := vg.image_pixels(img); px != nil {
+				o3d.software_set_external(sw, b.texture, px, int(img.info.width), int(img.info.height), halves = img.info.format == .RGBA16F)
 			}
 		}
 	}
-	defer for b in job.videos {
-		o3d.software_set_external(sw, b.texture, nil, 0, 0)
-	}
+	work.lane_sync()
 	w, h := int(job.width), int(job.height)
 	// resolved straight into the layer's image (o3d keeps no frame of its own)
-	o3d.software_render(sw, &job.scene, &v.geometries, &v.shaders, w, h, job.pool, &v.textures, out = pixels_of(images, job.image))
-	if vg.image_id_valid(job.depth_image) {
-		if out := pixels_of(images, job.depth_image); len(out) >= w * h * 8 {
-			o3d.software_depth_image(sw, job.far, slice.reinterpret([]f16, out)[:w * h * 4])
+	o3d.software_render(sw, &job.scene, &v.geometries, &v.shaders, w, h, &v.textures, out = vg.image_pixels(job.image))
+	work.lane_sync()
+	if lane == 0 {
+		if vg.image_valid(job.depth_image) {
+			if out := vg.image_pixels(job.depth_image); len(out) >= w * h * 8 {
+				o3d.software_depth_image(sw, job.far, slice.reinterpret([]f16, out)[:w * h * 4])
+			}
+		}
+		for b in job.videos {
+			o3d.software_set_external(sw, b.texture, nil, 0, 0)
 		}
 	}
+	work.lane_sync()
 }
 
 // Sets up o3d on the device on first use; false when it can't (`failure`).

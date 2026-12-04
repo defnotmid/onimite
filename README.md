@@ -308,10 +308,10 @@ records its frames, and one thread draws them on the GPU in frame order,
 converts them to I420 there and hands them to the encoder thread. The set
 of builders grows only while drawing waits for frames. `--software` takes
 the same path: the builders record, and one software backend draws each
-frame in row bands on the pool, so drawing's working set (layer images,
-scratch) exists once at any thread count (the whole otfx video at 24
-threads peaks at 266 MB, 4.8 GB before). `tools/threads_check.sh` compares
-decoded frames of the pool and `--threads 1`.
+frame in row bands on lanes (oplat's `work`), so drawing's working set
+(layer images, scratch) exists once at any thread count (the whole otfx
+video at 24 threads peaks at 266 MB, 4.8 GB before). `tools/threads_check.sh`
+compares decoded frames of every thread and of `--threads 1`.
 
 ## Scripts
 

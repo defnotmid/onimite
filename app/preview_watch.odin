@@ -503,7 +503,7 @@ watch_line_edit :: proc(app: ^App_State, s: ^ui.State) {
 watch_thumb :: proc(app: ^App_State, s: ^ui.State, dpi, h: f32, m: Media_File_Row, key: string) {
 	pv := &app.preview
 	side := h - 6 * dpi
-	image: vg.Image_Id
+	image: vg.Image
 	if m.thumb >= 0 && int(m.thumb) < len(pv.media.rows) && int(m.thumb) < len(pv.media_images) {
 		t := pv.media.rows[m.thumb]
 		if text_of(pv.media.text[:], t.name) == text_of(pv.tables.text[:], m.name) do image = pv.media_images[m.thumb]
@@ -512,7 +512,7 @@ watch_thumb :: proc(app: ^App_State, s: ^ui.State, dpi, h: f32, m: Media_File_Ro
 	ui.push_parent(s, ui.build_box(s, {}, ""))
 	ui.spacer(s, ui.px(3 * dpi))
 	ui.set_next_pref_width(s, ui.pct(1)); ui.set_next_pref_height(s, ui.px(side))
-	if vg.image_id_valid(image) {
+	if vg.image_valid(image) {
 		t := pv.media.rows[m.thumb]
 		b := ui.build_box(s, {}, fmt.tprintf("###watch_icon_%s", key))
 		draw := new(Image_Draw, context.temp_allocator)
@@ -531,7 +531,7 @@ watch_thumb :: proc(app: ^App_State, s: ^ui.State, dpi, h: f32, m: Media_File_Ro
 
 // An image a box shows contained in it (letterboxed), drawn with ovg.
 Image_Draw :: struct {
-	image: vg.Image_Id,
+	image: vg.Image,
 	size:  [2]u32,
 }
 

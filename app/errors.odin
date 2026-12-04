@@ -56,6 +56,7 @@ Error :: enum u8 {
 	Parts_Read,
 	Encoder,
 	Read_Back,
+	Draw,
 	// Batches.
 	Batch_Read,
 	Batch_Json,
@@ -136,6 +137,7 @@ FAILURE_TEXT := [Error]string {
 	.Snapshot_Size      = "snapshot {path} is {n}x{m} but frame {spec} renders at {frame_size}: check it at the --scale it was approved at, or accept the new size with --update",
 	.Encoder            = "{encoder}",
 	.Read_Back          = "can not read frame {n} back from the GPU ({gpu})",
+	.Draw               = "can not draw frame {n} ({gpu})",
 	.Parts_Read         = "can not read {path} as `audio parts --json` output",
 	.Batch_Read         = "can not read the batch rows {path}: {os}",
 	.Batch_Json         = "{path}: invalid JSON ({json})",

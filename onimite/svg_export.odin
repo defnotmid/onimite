@@ -496,6 +496,10 @@ export_primitive :: proc(e: ^Svg_Export, fl: vg.Filter, images: []string, p: vg.
 				png_href(b, img.pixels, img.width, img.height)
 			}
 		}
+	case .Draw:
+		// Internal ovg step for feImage referencing a document element; not
+		// produced by onimite's filter nodes.
+		return
 	}
 	if p.has_subregion {
 		rect_attrs(b, p.subregion)

@@ -349,7 +349,7 @@ COMMAND_KINDS := [Command_Kind]Command_Descriptor {
 	.Backend_Set = {help = "regs.flag: draw on the CPU instead of the GPU", domain = .Settings},
 	.Scale_Set = {help = "regs.scalar output scale for later renders (0 = not given)", domain = .Settings},
 	.Image_Cache_Set = {help = "regs.count MB of decoded images the media keeps (least recently used freed first)", domain = .Settings},
-	.Threads_Set = {help = "regs.count threads for fork-join work, the caller's included (0 = one per core; 1 = no task pool, everything on the caller)", domain = .Settings},
+	.Threads_Set = {help = "regs.count threads: the lanes of parallel work, the caller's included, and the builders beside it (0 = one per core; 1 = everything on the caller)", domain = .Settings},
 	.Debug_Set = {help = ".Timing in regs.flags: time and log what runs (ONIMITE_DEBUG); .Clip_Log: the video clip frames each preview frame shows", domain = .Settings},
 	.Batch_Render = {
 		help = "Render once per row: regs.props the rows (.json array of objects or .csv), regs.path the output template (`{field}` from the row, `{index}` the row number), regs.rows the rows to render (1-based, inclusive; 0 = from the first / to the last)",

@@ -15,6 +15,7 @@ import script "../script"
 import vg "deps:ovg"
 import vgg "deps:ovg/gpu"
 import ogpu "deps:oplat/gpu"
+import work "deps:oplat/work"
 
 // The preview's render worker: one thread owning the Lua state, the media,
 // the onimite renderer and the ovg canvas (on the process's GPU device,
@@ -222,11 +223,9 @@ Render_Worker :: struct {
 	media_dir:      string,
 	// The app's video decode threads (thread-safe; shared by every media).
 	video:          ^enc.Video_Decoders,
-	// The app's task pool, borrowed for media decoding: while the preview
-	// runs, only the worker's loads use it.
-	pool:           ^thread.Pool,
-	// The app's background pool: the media's songs render on it.
-	background:     ^thread.Pool,
+	// The app's thread count: the lanes its draws, loads and songs run on,
+	// and its clip builds' threads.
+	threads:        int,
 	thread:         ^thread.Thread,
 
 	// What the script's track_changes stamped, for the next load's.
@@ -276,7 +275,7 @@ Render_Worker :: struct {
 	waves:          Wave_Builder,
 	media_table:    Media_Table,
 	media_dirty:    bool,
-	// The clips the script defers, built on the pool or (no pool) here, one
+	// The clips the script defers, built on threads or (one thread) here, one
 	// per idle step (nil: none or all drained), and earlier loads' builds
 	// still finishing a clip.
 	clips:          ^Clip_Builds,
@@ -556,17 +555,17 @@ worker_clips_start :: proc(w: ^Render_Worker, s: ^script.Script, tl: om.Timeline
 	for o, i in order {
 		sorted[i] = names[o]
 	}
-	b := clip_builds_make(sorted, w.pool, w.background, nil, w.script_path, w.media_dir, w.script_args, w.script_props, w.script.clock, w.video)
+	b := clip_builds_make(sorted, w.threads, nil, w.script_path, w.media_dir, w.script_args, w.script_props, w.script.clock, w.video)
 	b.wake, b.wake_data = worker_wake, w
 	w.clips_began = time.tick_now()
 	clip_builds_start(b)
 	w.clips = b
 }
 
-// Whether the worker builds clips itself (no pool) and has some left.
+// Whether the worker builds clips itself (one lane) and has some left.
 @(private = "file")
 clips_built_here :: proc(w: ^Render_Worker) -> bool {
-	return w.clips != nil && w.clips.pool == nil
+	return w.clips != nil && w.clips.lanes <= 1
 }
 
 // Cancels the current builds (a job finishes the clip it is on) and frees
@@ -837,7 +836,7 @@ worker_idle :: proc(w: ^Render_Worker, asked: Idle_Asked) {
 			w.media_dirty = false
 			media_table_build(&w.media_table, w.media)
 		} else {
-			publish = media_table_thumbs(&w.media_table, w.media, MEDIA_THUMBS_PER_STEP * om.pool_count(w.pool), w.pool)
+			publish = media_table_thumbs(&w.media_table, w.media, MEDIA_THUMBS_PER_STEP * max(w.threads - 1, 1), w.threads)
 			// Their decodes count against the image budget too.
 			om.media_evict(w.media)
 		}
@@ -881,7 +880,7 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 	media := w.media
 	if reload_media || media == nil {
 		media = new(om.Media)
-		media_open(media, w.image_budget, w.video, w.background)
+		media_open(media, w.image_budget, w.video, w.threads)
 		// songs' tables built in the background wake the worker when they land
 		om.music_set_wake(media, worker_wake, w)
 		if os.exists(w.media_dir) {
@@ -893,7 +892,7 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 			w.mb.load_phase = .Media
 			w.mb.load_files = files
 			sync.mutex_unlock(&w.mb.mutex)
-			om.media_load_dir(media, w.media_dir, w.pool)
+			om.media_load_dir(media, w.media_dir, w.threads)
 		}
 		sync.mutex_lock(&w.mb.mutex)
 		w.mb.load_phase = .Script
@@ -904,7 +903,7 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 	retired_mark := om.music_retired_mark(media)
 	// Lines an edit added are synthesized by the load; its rows are matched
 	// with the last good load's (track_changes), changed at the frame asked.
-	loaded := script.load(next, w.script_path, w.script_args, media, nil, w.script_props, w.pool, {start = req.now_start, at = req.now, rows = &w.changes})
+	loaded := script.load(next, w.script_path, w.script_args, media, nil, w.script_props, w.threads, {start = req.now_start, at = req.now, rows = &w.changes})
 	if loaded != nil {
 		// The Watch's problems and the video show it.
 		delete(w.load_error)
@@ -941,10 +940,16 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 	steps: [6]time.Tick
 	steps[0] = time.tick_now()
 	if w.renderer_ok {
+		if w.video != nil {
+			enc.video_decoders_unbind(w.video, &w.renderer.vgr)
+		}
 		om.renderer_destroy(&w.renderer)
 		w.renderer_ok = false
 	}
 	if w.thumb_ok {
+		if w.thumb_video.workers != nil {
+			enc.video_decoders_unbind(&w.thumb_video, &w.thumb.vgr)
+		}
 		om.renderer_destroy(&w.thumb)
 		w.thumb_ok = false
 	}
@@ -972,7 +977,7 @@ worker_load :: proc(w: ^Render_Worker, req: Render_Request, reload_media: bool) 
 	// the script builds) is made in the background: the frame draws without
 	// it and again once it lands.
 	next.audio_later = true
-	// Clips the script makes (built on the pool below): a kept media's
+	// Clips the script makes (built on threads below): a kept media's
 	// copies are from the last version of the script.
 	for name in script.audio_pending_names(next) {
 		if clip, ok := om.media_take_audio(media, name); ok {
@@ -1110,12 +1115,18 @@ worker_renderer :: proc(w: ^Render_Worker, scale: f32) -> ^om.Renderer {
 		return nil
 	}
 	if w.renderer_ok && w.renderer.scale != scale {
+		if w.video != nil {
+			enc.video_decoders_unbind(w.video, &w.renderer.vgr)
+		}
 		om.renderer_destroy(&w.renderer)
 		w.renderer_ok = false
 	}
 	if !w.renderer_ok {
 		if !renderer_open(w, &w.renderer, &w.gpu, &w.gpu_ok, &w.gpu3d, scale) {
 			return nil
+		}
+		if w.video != nil {
+			enc.video_decoders_bind(w.video, &w.renderer.vgr, !w.software && w.gpu_ok)
 		}
 		// Seeks restore the nearest earlier checkpoint of feedback buffers.
 		om.feedback_checkpoints(&w.renderer, om.FEEDBACK_CHECKPOINT_EVERY)
@@ -1136,7 +1147,7 @@ renderer_open :: proc(w: ^Render_Worker, r: ^om.Renderer, gpu: ^vgg.Gpu_Backend,
 		gpu3d.device = w.device
 		r.gpu3d = gpu3d
 	}
-	r.pool = w.pool
+	om.renderer_set_lanes(r, w.threads)
 	return true
 }
 
@@ -1283,6 +1294,9 @@ thumb_clips_update :: proc(w: ^Render_Worker) {
 // Closes the thumbnail decoders and frees their clip table.
 @(private = "file")
 thumb_clips_release :: proc(w: ^Render_Worker) {
+	if w.thumb_ok && w.thumb_video.workers != nil {
+		enc.video_decoders_unbind(&w.thumb_video, &w.thumb.vgr)
+	}
 	om.video_clips_destroy(&w.thumb_videos)
 	w.thumb_videos = {}
 	if w.thumb_video.workers != nil {
@@ -1300,6 +1314,9 @@ thumb_render :: proc(w: ^Render_Worker, frame: int) {
 		if !renderer_open(w, &w.thumb, &w.thumb_gpu, &w.thumb_gpu_ok, &w.thumb_gpu3d, scale) {
 			w.thumb_size = {}
 			return
+		}
+		if w.thumb_video.workers != nil {
+			enc.video_decoders_bind(&w.thumb_video, &w.thumb.vgr, !w.software && w.thumb_gpu_ok)
 		}
 		w.thumb.ctx.videos = &w.thumb_videos
 		// Thumbnails warm feedback buffers up for a second instead of
@@ -1381,9 +1398,15 @@ worker_release :: proc(w: ^Render_Worker) {
 		_ = ogpu.wait(w.device, ogpu.submitted(w.device))
 	}
 	if w.renderer_ok {
+		if w.video != nil {
+			enc.video_decoders_unbind(w.video, &w.renderer.vgr)
+		}
 		om.renderer_destroy(&w.renderer)
 	}
 	if w.thumb_ok {
+		if w.thumb_video.workers != nil {
+			enc.video_decoders_unbind(&w.thumb_video, &w.thumb.vgr)
+		}
 		om.renderer_destroy(&w.thumb)
 	}
 	om.view3d_gpu_destroy(&w.gpu3d)

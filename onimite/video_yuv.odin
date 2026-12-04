@@ -20,7 +20,6 @@ Yuv_Program :: struct {
 	// Its module: the GPU's code and the CPU program (shader_options).
 	module:  ^oksl.Module,
 	program: vg.Program_Id,
-	cpu:     ^Shader_Cpu,
 	failed:  bool,
 }
 
@@ -32,7 +31,6 @@ yuv_program_destroy :: proc(p: ^Yuv_Program, c: ^vg.Canvas) {
 	if p.module != nil {
 		oksl.destroy(p.module)
 	}
-	free(p.cpu)
 	p^ = {}
 }
 
@@ -74,16 +72,18 @@ draws_on_gpu :: proc "contextless" (r: ^Renderer) -> bool {
 @(private)
 video_slot_planes :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 	planes := &r.video_images.planes[slot]
-	if vg.image_id_valid(planes[0]) {
+	if vg.image_valid(planes[0]) {
 		return true
 	}
-	format: vg.Pixel_Format = .Gray16 if info.format.wide else .Gray8
+	bpp := 2 if info.format.wide else 1
 	for i in 0 ..< 4 {
 		w, h := video_plane_size(info.format, info.width, info.height, i)
 		if w == 0 {
 			continue
 		}
-		id, err := vg.create_image_empty(&r.canvas, u32(w), u32(h), format, {.Nearest})
+		zero := make([]u8, w * h * bpp, context.temp_allocator)
+		src := vg.image_source_gray16(zero, u32(w), u32(h)) if info.format.wide else vg.image_source_gray(zero, u32(w), u32(h))
+		id, err := vgr_make_image(r, src, {})
 		if err != nil {
 			report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
 			video_slot_planes_free(r, slot)
@@ -97,10 +97,12 @@ video_slot_planes :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 @(private)
 video_slot_planes_free :: proc(r: ^Renderer, slot: int) {
 	for &id in r.video_images.planes[slot] {
-		if vg.image_id_valid(id) {
-			vg.delete_image(&r.canvas, id)
-		}
+		vgr_destroy_image(r, id)
 		id = {}
+	}
+	for &dev in r.video_images.reuse_planes[slot] {
+		vgr_destroy_image(r, dev)
+		dev = {}
 	}
 }
 
@@ -122,9 +124,24 @@ video_plane_sources :: proc(f: Video_Frame) -> (sources: [4]vg.Image_Source) {
 	return
 }
 
-// Records the conversion of slot `slot`'s planes into its image.
+// Slot images (slot_image) for the planes of `width x height` frames in
+// format `f`, from slot `at` on, plane `i` at `at + i` (none for planes the
+// format lacks): the images the player's uploads fill.
 @(private)
-video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
+video_plane_slots :: proc(f: Video_Format, width, height: int, at: u32) -> (planes: [4]vg.Image) {
+	for i in 0 ..< 4 {
+		w, h := video_plane_size(f, width, height, i)
+		if w == 0 {
+			continue
+		}
+		planes[i] = vg.slot_image(at + u32(i), {{}, u32(w), u32(h), .Gray16 if f.wide else .Gray8})
+	}
+	return
+}
+
+// Records the conversion of `planes` into slot `slot`'s image.
+@(private)
+video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info, planes: [4]vg.Image) -> bool {
 	y := &r.video_images.yuv
 	if y.module == nil {
 		if y.failed {
@@ -136,7 +153,7 @@ video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 			y.failed = true
 			return false
 		}
-		prog, err := shader_register(r, m, &y.cpu)
+		prog, err := shader_register(r, m)
 		if err != nil {
 			y.failed = true
 			report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
@@ -147,7 +164,7 @@ video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 	m := y.module
 	block := make([]u8, m.block_size, context.temp_allocator)
 	oksl.write_input(m, block, .Resolution, {f32(info.width), f32(info.height), 1})
-	planes := r.video_images.planes[slot]
+	planes := planes
 	for i in 0 ..< 4 {
 		w, h := video_plane_size(info.format, info.width, info.height, i)
 		oksl.write_input(m, block, .Channel_Resolution, {f32(max(w, 1)), f32(max(h, 1)), 1}, i)
@@ -162,7 +179,7 @@ video_yuv_run :: proc(r: ^Renderer, slot: int, info: Video_Info) -> bool {
 	oksl.set_uniform(m, block, "gamut_r", u.gamut[0][:])
 	oksl.set_uniform(m, block, "gamut_g", u.gamut[1][:])
 	oksl.set_uniform(m, block, "gamut_b", u.gamut[2][:])
-	if err := vg.run_program(&r.canvas, y.program, r.video_images.image[slot], block, planes[:]); err != nil {
+	if err := vg.run_program(&r.canvas, y.program, r.video_images.image[slot], block, planes[:], channel_sampling = {.Nearest, .Nearest, .Nearest, .Nearest}); err != nil {
 		report(&r.ctx, .Error, {code = .Video_Frame_Image, gpu = err})
 		return false
 	}

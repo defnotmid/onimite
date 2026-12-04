@@ -63,7 +63,7 @@ Feedback :: struct {
 	width:       [dynamic]u32,
 	height:      [dynamic]u32,
 	passes:      [dynamic]Pass_Set,
-	images:      [dynamic][oksl.PASS_MAX][2]vg.Image_Id,
+	images:      [dynamic][oksl.PASS_MAX][2]vg.Image,
 	current:     [dynamic]u8,
 	has_last:    [dynamic]bool,
 	// The last frame drawn whole (every instance in it ran; NO_FRAME before
@@ -75,7 +75,7 @@ Feedback :: struct {
 	warmup:      int,
 	// Freed buffer images kept for reuse (parallel arrays, by size), with
 	// the frame they were freed at.
-	spare:       [dynamic]vg.Image_Id,
+	spare:       [dynamic]vg.Image,
 	spare_size:  [dynamic][2]u32,
 	spare_since: [dynamic]int,
 	// While catching up: the instances that run and the frame each starts
@@ -87,7 +87,6 @@ Feedback :: struct {
 	// channel's texel.
 	copy:        ^oksl.Module,
 	copy_prog:   vg.Program_Id,
-	copy_cpu:    ^Shader_Cpu,
 }
 
 // Copies of instances' buffers at frames `every` apart (parallel arrays).
@@ -102,14 +101,14 @@ Feedback_Checkpoints :: struct {
 	width:    [dynamic]u32,
 	height:   [dynamic]u32,
 	passes:   [dynamic]Pass_Set,
-	images:   [dynamic][oksl.PASS_MAX]vg.Image_Id,
+	images:   [dynamic][oksl.PASS_MAX]vg.Image,
 	last_use: [dynamic]u64,
 }
 
 // A shader's feedback passes' outputs of this frame and of the last (none
 // on the instance's first frame), by pass index, and their size.
 Feedback_Outputs :: struct {
-	this, last: [oksl.PASS_MAX]vg.Image_Id,
+	this, last: [oksl.PASS_MAX]vg.Image,
 	size:       [3]f32,
 }
 
@@ -132,27 +131,27 @@ feedback_checkpoints :: proc(r: ^Renderer, every: int, budget: int = FEEDBACK_CH
 	checkpoint_evict(r, 0)
 }
 
-feedback_destroy :: proc(fb: ^Feedback, c: ^vg.Canvas) {
+feedback_destroy :: proc(fb: ^Feedback, r: ^Renderer) {
+	c := &r.canvas
 	for pairs, i in fb.images {
 		for pi in fb.passes[i] {
-			vg.delete_image(c, pairs[pi][0])
-			vg.delete_image(c, pairs[pi][1])
+			vgr_destroy_image(r, pairs[pi][0])
+			vgr_destroy_image(r, pairs[pi][1])
 		}
 	}
 	for id in fb.spare {
-		vg.delete_image(c, id)
+		vgr_destroy_image(r, id)
 	}
 	cp := &fb.checkpoints
 	for ids, i in cp.images {
 		for pi in cp.passes[i] {
-			vg.delete_image(c, ids[pi])
+			vgr_destroy_image(r, ids[pi])
 		}
 	}
 	if vg.program_id_valid(fb.copy_prog) {
 		vg.delete_program(c, fb.copy_prog)
 	}
 	oksl.destroy(fb.copy)
-	free(fb.copy_cpu)
 	delete(fb.key)
 	delete(fb.frame)
 	delete(fb.seen)
@@ -276,7 +275,7 @@ feedback_instance :: proc(r: ^Renderer, key: u64, passes: Pass_Set, w, h: u32) -
 		append(&fb.width, 0)
 		append(&fb.height, 0)
 		append(&fb.passes, Pass_Set{})
-		append(&fb.images, [oksl.PASS_MAX][2]vg.Image_Id{})
+		append(&fb.images, [oksl.PASS_MAX][2]vg.Image{})
 		append(&fb.current, 0)
 		append(&fb.has_last, false)
 	}
@@ -287,7 +286,7 @@ feedback_instance :: proc(r: ^Renderer, key: u64, passes: Pass_Set, w, h: u32) -
 	for pi in passes {
 		for k in 0 ..< 2 {
 			id := feedback_image(r, w, h)
-			if !vg.image_id_valid(id) {
+			if !vg.image_valid(id) {
 				feedback_remove(r, i)
 				return -1
 			}
@@ -301,7 +300,7 @@ feedback_instance :: proc(r: ^Renderer, key: u64, passes: Pass_Set, w, h: u32) -
 
 // A `w x h` RGBA16F image: a spare one of that size, else a new one.
 @(private = "file")
-feedback_image :: proc(r: ^Renderer, w, h: u32) -> vg.Image_Id {
+feedback_image :: proc(r: ^Renderer, w, h: u32) -> vg.Image {
 	fb := &r.shader_state.feedback
 	for size, k in fb.spare_size {
 		if size == {w, h} {
@@ -312,7 +311,7 @@ feedback_image :: proc(r: ^Renderer, w, h: u32) -> vg.Image_Id {
 			return id
 		}
 	}
-	id, err := vg.create_image_empty(&r.canvas, w, h, .RGBA16F, {})
+	id, err := vgr_create_target(r, w, h, .RGBA16F, {})
 	if err != nil {
 		report(&r.ctx, .Error, {code = .Shader_Buffer, n = i64(w), m = i64(h), gpu = err})
 		return {}
@@ -326,7 +325,7 @@ feedback_release :: proc(r: ^Renderer, i: int) {
 	fb := &r.shader_state.feedback
 	for pi in fb.passes[i] {
 		for k in 0 ..< 2 {
-			if vg.image_id_valid(fb.images[i][pi][k]) {
+			if vg.image_valid(fb.images[i][pi][k]) {
 				append(&fb.spare, fb.images[i][pi][k])
 				append(&fb.spare_size, [2]u32{fb.width[i], fb.height[i]})
 				append(&fb.spare_since, r.ctx.frame.global_index)
@@ -367,7 +366,7 @@ feedback_end_frame :: proc(r: ^Renderer) {
 	}
 	for k := len(fb.spare) - 1; k >= 0; k -= 1 {
 		if abs(frame - fb.spare_since[k]) > SPARE_FRAMES {
-			vg.delete_image(&r.canvas, fb.spare[k])
+			vgr_destroy_image(r, fb.spare[k])
 			unordered_remove(&fb.spare, k)
 			unordered_remove(&fb.spare_size, k)
 			unordered_remove(&fb.spare_since, k)
@@ -441,8 +440,7 @@ feedback_catch_up :: proc(r: ^Renderer, index: int, rec: ^Frame_Record = nil) {
 			r.video_uploads, sim.video = sim.video, r.video_uploads
 			clear(&r.video_uploads)
 		} else {
-			r.software.pool = software_pool(r)
-			canvas_flush(r)
+			flush_frame(r)
 		}
 	}
 	if start < index {
@@ -493,17 +491,17 @@ checkpoint_capture :: proc(r: ^Renderer, i: int, frame: int) {
 	}
 	w, h := fb.width[i], fb.height[i]
 	passes := fb.passes[i]
-	ids: [oksl.PASS_MAX]vg.Image_Id
+	ids: [oksl.PASS_MAX]vg.Image
 	for pi in passes {
-		id, err := vg.create_image_empty(&r.canvas, w, h, .RGBA16F, {})
+		id, err := vgr_create_target(r, w, h, .RGBA16F, {})
 		if err != nil || !feedback_copy(r, id, fb.images[i][pi][fb.current[i]], w, h) {
 			for d in ids {
-				if vg.image_id_valid(d) {
-					vg.delete_image(&r.canvas, d)
+				if vg.image_valid(d) {
+					vgr_destroy_image(r, d)
 				}
 			}
 			if err == nil {
-				vg.delete_image(&r.canvas, id)
+				vgr_destroy_image(r, id)
 			}
 			return
 		}
@@ -534,7 +532,7 @@ checkpoint_evict :: proc(r: ^Renderer, keep: int) {
 			}
 		}
 		for pi in cp.passes[oldest] {
-			vg.delete_image(&r.canvas, cp.images[oldest][pi])
+			vgr_destroy_image(r, cp.images[oldest][pi])
 		}
 		cp.bytes -= card(cp.passes[oldest]) * int(cp.width[oldest] * cp.height[oldest]) * 8
 		ordered_remove(&cp.frame, oldest)
@@ -588,7 +586,7 @@ checkpoint_restore :: proc(r: ^Renderer, c: int, passes: Pass_Set) -> bool {
 
 // Copies `src` into `dst` (both `w x h` RGBA16F) with the copy program.
 @(private = "file")
-feedback_copy :: proc(r: ^Renderer, dst, src: vg.Image_Id, w, h: u32) -> bool {
+feedback_copy :: proc(r: ^Renderer, dst, src: vg.Image, w, h: u32) -> bool {
 	fb := &r.shader_state.feedback
 	if fb.copy == nil {
 		m, _, ok := oksl.compile(COPY_SKSL, shader_options())
@@ -596,7 +594,7 @@ feedback_copy :: proc(r: ^Renderer, dst, src: vg.Image_Id, w, h: u32) -> bool {
 		if !ok {
 			return false
 		}
-		prog, err := shader_register(r, m, &fb.copy_cpu)
+		prog, err := shader_register(r, m)
 		if err != nil {
 			return false
 		}

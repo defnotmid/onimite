@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:os"
-import "core:thread"
 import om "../onimite"
 import enc "../encode"
 import script "../script"
@@ -13,6 +12,7 @@ import vg "deps:ovg"
 import odimg "deps:oicut/image"
 import vgg "deps:ovg/gpu"
 import ogpu "deps:oplat/gpu"
+import work "deps:oplat/work"
 import platform "../platform"
 
 App_State :: struct {
@@ -69,18 +69,10 @@ App_State :: struct {
 	// Why the command failed (`fail`), its strings in the arena.
 	failure:        Failure,
 	failure_arena:  virtual.Arena,
-	// The application's task pool for fork-join work (media decoding, frame
-	// building and PNG writing in renders, native encoder slices, shader
-	// bands on the CPU), lent to the libraries; see onimite/pool.odin. Nil
-	// with --threads 1: everything runs on its caller.
-	pool:           ^thread.Pool,
-	pool_storage:   thread.Pool,
-	// The background pool, capped (background_threads): songs' renders and
-	// the other audio work (odawg's engine, through `background_work`), so
-	// that frames keep the cores they need. Nil with --threads 1.
-	background:         ^thread.Pool,
-	background_storage: thread.Pool,
-	background_work:    om.Pool_Work,
+	// How many threads the app's work runs on: the lanes of its parallel
+	// steps (`oplat/work`) and its builders, songs and writes beside them.
+	// 1 with --threads 1: everything runs on its caller.
+	threads:      int,
 }
 
 app_init :: proc(app: ^App_State) {
@@ -89,8 +81,8 @@ app_init :: proc(app: ^App_State) {
 	app.image_budget = om.IMAGE_BUDGET_DEFAULT
 	_ = virtual.arena_init_growing(&app.failure_arena)
 	enc.video_decoders_init(&app.video)
-	pool_set_threads(app, 0)
-	media_open(&app.media, app.image_budget, &app.video, app.background)
+	threads_set(app, 0)
+	media_open(&app.media, app.image_budget, &app.video, app.threads)
 	speech.set_log(speech_log, false)
 }
 
@@ -102,60 +94,30 @@ speech_log :: proc(message: string) {
 
 // A media ready to load (every one the app makes is set up here): the
 // image budget, the host's decoder for video clips on `video` (nil: none)
-// and the pool its songs render on (nil: their caller).
-media_open :: proc(m: ^om.Media, budget: int, video: ^enc.Video_Decoders, background: ^thread.Pool) {
+// and the lanes its songs load and render on (1: their caller).
+media_open :: proc(m: ^om.Media, budget: int, video: ^enc.Video_Decoders, lanes: int) {
 	om.media_init(m)
 	m.cache.budget = budget
 	if video != nil {
 		m.videos.source = enc.video_source(video)
 	}
-	om.music_set_pool(m, background)
+	om.music_set_lanes(m, lanes)
 }
 
-// The task pools, sharing `threads` threads in all (0: one per core): the
-// background pool takes its share (background_threads) and the frame pool
-// the rest, the caller included, so the two together use what was given.
-// One thread means no pools: everything runs on its caller.
+// The app's thread count for `threads` (0: one per logical CPU). `--threads
+// 1` starts no threads: everything runs on its caller.
 @(private)
-pool_set_threads :: proc(app: ^App_State, threads: int) {
+threads_set :: proc(app: ^App_State, threads: int) {
+	n := threads if threads > 0 else work.default_threads() + 1
+	app.threads = max(n, 1)
 	if app.media.music != nil {
-		om.music_set_pool(&app.media, nil)
+		om.music_set_lanes(&app.media, app.threads)
 	}
-	om.pool_work_destroy(&app.background_work)
-	for p in ([2]^^thread.Pool{&app.pool, &app.background}) {
-		if p^ != nil {
-			thread.pool_finish(p^)
-			thread.pool_destroy(p^)
-			p^ = nil
-		}
-	}
-	n := threads if threads > 0 else os.get_processor_core_count()
-	if n > 1 {
-		background := background_threads(n)
-		thread.pool_init(&app.background_storage, os.heap_allocator(), background)
-		thread.pool_start(&app.background_storage)
-		app.background = &app.background_storage
-		if workers := n - background - 1; workers > 0 {
-			thread.pool_init(&app.pool_storage, os.heap_allocator(), workers)
-			thread.pool_start(&app.pool_storage)
-			app.pool = &app.pool_storage
-		}
-	}
-	om.pool_work_init(&app.background_work, app.background)
-	if app.media.music != nil {
-		om.music_set_pool(&app.media, app.background)
-	}
-}
-
-// The background pool's share of `n` threads: a quarter (at least one), so
-// a song rendering while the preview plays leaves the frames the rest.
-@(private)
-background_threads :: proc(n: int) -> int {
-	return max(n / 4, 1)
 }
 
 app_destroy :: proc(app: ^App_State) {
 	if app.renderer_ready {
+		enc.video_decoders_unbind(&app.video, &app.renderer.vgr)
 		om.renderer_destroy(&app.renderer)
 	}
 	om.view3d_gpu_destroy(&app.gpu3d)
@@ -171,7 +133,6 @@ app_destroy :: proc(app: ^App_State) {
 	om.media_destroy(&app.media)
 	enc.video_decoders_destroy(&app.video)
 	command_storage_destroy(&app.commands)
-	pool_set_threads(app, 1)
 }
 
 DISPATCH_PASS_LIMIT :: 16
@@ -223,7 +184,7 @@ command_apply :: proc(app: ^App_State, row: Command_Row) -> Error {
 	case .Script_Load:
 		return script_load(app, regs)
 	case .Threads_Set:
-		pool_set_threads(app, regs.count)
+		threads_set(app, regs.count)
 	case .Scale_Set:
 		app.scale = f32(regs.scalar) if regs.scalar > 0 else 1
 		app.scale_given = regs.scalar > 0
@@ -313,7 +274,7 @@ script_load :: proc(app: ^App_State, regs: Command_Regs) -> Error {
 	if app.media_loaded {
 		dir := app.media_dir
 		if os.exists(dir) {
-			if om.media_load_dir(&app.media, dir, app.pool) != nil {
+			if om.media_load_dir(&app.media, dir, app.threads) != nil {
 				fmt.eprintfln("can not read media directory %s", dir)
 			}
 		} else if regs.media != "" {
@@ -336,6 +297,7 @@ script_load :: proc(app: ^App_State, regs: Command_Regs) -> Error {
 @(private)
 script_reload :: proc(app: ^App_State, row: string) -> Error {
 	if app.renderer_ready {
+		enc.video_decoders_unbind(&app.video, &app.renderer.vgr)
 		om.renderer_destroy(&app.renderer)
 		app.renderer_ready = false
 	}
@@ -350,7 +312,7 @@ script_reload :: proc(app: ^App_State, row: string) -> Error {
 	// The main load synthesizes the spoken lines the store lacks (the
 	// preview's too, before its window opens); frame builders and the
 	// preview's worker read them from the store.
-	loaded := script.load(&app.script, app.script_path, app.script_args, &app.media, nil, props[:], app.pool, {start = app.now, at = app.now})
+	loaded := script.load(&app.script, app.script_path, app.script_args, &app.media, nil, props[:], app.threads, {start = app.now, at = app.now})
 	if loaded != nil {
 		return fail(app, {code = .Script, script = app.script.failure})
 	}
@@ -382,6 +344,7 @@ script_inputs_clear :: proc(app: ^App_State) {
 @(private)
 renderer :: proc(app: ^App_State, scale: f32) -> (^om.Renderer, Error) {
 	if app.renderer_ready && app.renderer_scale != scale {
+		enc.video_decoders_unbind(&app.video, &app.renderer.vgr)
 		om.renderer_destroy(&app.renderer)
 		app.renderer_ready = false
 	}
@@ -409,7 +372,8 @@ renderer :: proc(app: ^App_State, scale: f32) -> (^om.Renderer, Error) {
 		if err := om.renderer_init(&app.renderer, &app.script.video, &app.media, scale, backend); err != nil {
 			return nil, fail(app, {code = .Renderer, render = err})
 		}
-		app.renderer.pool = app.pool
+		enc.video_decoders_bind(&app.video, &app.renderer.vgr, backend != nil)
+		om.renderer_set_lanes(&app.renderer, app.threads)
 		if backend != nil {
 			app.renderer.gpu3d = &app.gpu3d
 		}

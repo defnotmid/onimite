@@ -4,8 +4,8 @@ import "core:hash"
 import "core:math/linalg"
 import "core:mem/virtual"
 import "core:reflect"
-import "core:thread"
 import "deps:o3d"
+import work "deps:oplat/work"
 import vg "deps:ovg"
 
 // The frame's motion over the shutter (the motion table). Frame k is built
@@ -203,25 +203,38 @@ frame_blur_destroy :: proc(b: ^Frame_Blur) {
 // blurs with): nothing when it kept none. The frame is blurred as it is
 // blended, as ovg composites 2D, so a streak over half a pixel's time is
 // half its opacity, as a draw at half opacity is.
-frame_blur_software :: proc(b: ^Frame_Blur, sw: ^vg.Software_Backend, pool: ^thread.Pool) {
+//
+// Lane code, as o3d's blur is: alone on a thread that is no lane; in lanes,
+// called by every lane with the same arguments, the pixels shared among
+// them by rows.
+frame_blur_software :: proc(b: ^Frame_Blur, sw: ^vg.Software_Backend) {
 	velocity, nearness := vg.software_backend_velocity(sw)
 	w, h := int(sw.width), int(sw.height)
 	if len(velocity) < w * h || w * h == 0 {
 		return
 	}
-	resize(&b.color, w * h)
-	resize(&b.out, w * h)
-	px := sw.pixels
-	for &c, k in b.color {
-		c = {f32(px[4 * k]), f32(px[4 * k + 1]), f32(px[4 * k + 2]), f32(px[4 * k + 3])} / 255
+	lane, lanes := work.lane_here()
+	if lane == 0 {
+		resize(&b.color, w * h)
+		resize(&b.out, w * h)
 	}
+	work.lane_sync()
+	px := sw.pixels
+	first, end := work.lane_range(h, lane, lanes)
+	for k in first * w ..< end * w {
+		b.color[k] = {f32(px[4 * k]), f32(px[4 * k + 1]), f32(px[4 * k + 2]), f32(px[4 * k + 3])} / 255
+	}
+	work.lane_sync()
 	params := o3d.Motion_Blur{max_blur = o3d.MOTION_MAX_BLUR * f32(h), depth_scale = FRAME_BLUR_DEPTH_SCALE}
-	o3d.motion_blur(&b.tables, b.color[:], velocity, nearness, w, h, params, b.out[:], pool)
-	for c, k in b.out {
+	o3d.motion_blur(&b.tables, b.color[:], velocity, nearness, w, h, params, b.out[:])
+	work.lane_sync()
+	for k in first * w ..< end * w {
+		c := b.out[k]
 		for j in 0 ..< 4 {
 			px[4 * k + j] = u8(clamp(c[j] * 255 + 0.5, 0, 255))
 		}
 	}
+	work.lane_sync()
 }
 
 // A 2D frame's nearness rises by one surface per draw (vg.set_motion):

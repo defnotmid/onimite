@@ -14,6 +14,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import work "deps:oplat/work"
 import oanalyze "deps:odawg/analyze"
 import oassets "deps:odawg/assets"
 import obase "deps:odawg/base"
@@ -27,7 +28,7 @@ import ospec "deps:odawg/spec"
 // sounds a track plays by name, like a clip. A song is data (its form, its
 // tracks and every note). Its sound is made once, when something needs all
 // of it (a lane's peaks, a table a frame reads): its render, kept with it,
-// made in one pass, odawg's stream on the host's background pool;
+// made in one pass, odawg's stream on the music's lanes;
 // lanes and tables are views of it. The mix streams songs from odawg's
 // engine. The video's sample sets (what its Samplers play) are one bank,
 // shared by its songs.
@@ -53,19 +54,16 @@ Music :: struct {
 	// song is composed, and only the zones its notes reach loaded, when its
 	// sound is first wanted (music_load).
 	bank:    odevice.Bank,
-	// Where songs render: the host's background pool (music_set_pool; nil:
-	// on their caller) and odawg's engine's view of it. The driver renders
-	// the wanted songs one after another (started by music_drain, ending
-	// when none is left); whether it runs, whether it must stop (the media
-	// goes), the video sample whose song it renders first (atomic), spans
-	// landed and songs whole since the host looked (atomic), what a
+	// How many lanes songs load and render on (music_set_lanes; 1: their
+	// caller alone). The driver, a thread of its own when there are more,
+	// renders the wanted songs one after another (started by music_drain,
+	// ending when none is left); whether it runs, whether it must stop (the
+	// media goes), the video sample whose song it renders first (atomic),
+	// spans landed and songs whole since the host looked (atomic), what a
 	// waiting command hears a span land on, and who they tell.
-	pool:      ^thread.Pool,
-	work:      Pool_Work,
-	// A load's decodes on the same pool: a Pool_Work takes one call at a time,
-	// renders run beside loads, and loads go one at a time (bank_lock).
-	load_work: Pool_Work,
-	driver:    Pool_Job,
+	lanes:         int,
+	driver:        ^thread.Thread,
+	driver_active: bool,
 	running:   bool,
 	stopping:  bool,
 	focus:     i64,
@@ -137,9 +135,7 @@ Song_Clip :: struct {
 music_init :: proc(mu: ^Music) {
 	mu.songs = make(map[string]^Song_Clip)
 	mu.retired = make([dynamic]^Song_Clip)
-	mu.driver.procedure = music_driver
-	pool_work_init(&mu.work, nil)
-	pool_work_init(&mu.load_work, nil)
+	mu.lanes = 1
 	a := runtime.heap_allocator()
 	mu.bank.sets = make([dynamic]odevice.Sample_Set, a)
 	mu.bank.zones = make([dynamic]odevice.Zone, a)
@@ -156,9 +152,7 @@ music_destroy :: proc(mu: ^Music) {
 	sync.mutex_lock(&mu.lock)
 	mu.stopping = true
 	sync.mutex_unlock(&mu.lock)
-	pool_join(&mu.driver)
-	pool_work_destroy(&mu.work)
-	pool_work_destroy(&mu.load_work)
+	music_join_driver(mu)
 	for name, sc in mu.songs {
 		delete(name)
 		song_clip_free(sc)
@@ -197,11 +191,19 @@ song_clip_load :: proc(sc: ^Song_Clip) {
 			return
 		}
 		context.allocator = runtime.heap_allocator()
-		host := oassets.Bank_Host{root = mu.host_root, pinning = mu.pinning, pool = &mu.load_work.work_pool}
 		sc.load_findings = make(obase.Findings)
 		// the view's rows go to the song's own allocator (its arena, given
-		// when it was composed), whatever this context's is
-		oassets.song_load(&sc.song, &mu.bank, &sc.load_findings, oassets.progress_stderr, &host)
+		// when it was composed), whatever this context's is; the sample
+		// files decode on the music's lanes
+		Load :: struct {
+			sc:   ^Song_Clip,
+			host: oassets.Bank_Host,
+		}
+		load := Load{sc, {root = mu.host_root, pinning = mu.pinning}}
+		work.run_lanes(mu.lanes, proc(data: rawptr) {
+			load := (^Load)(data)
+			oassets.song_load(&load.sc.song, &load.sc.music.bank, &load.sc.load_findings, oassets.progress_stderr, &load.host)
+		}, &load)
 		sync.atomic_store(&sc.loaded, true)
 		sync.atomic_add(&mu.banks, 1)
 	}
@@ -559,7 +561,7 @@ song_table_later :: proc(sc: ^Song_Clip, st: ^Sound_Table) -> bool {
 	return false
 }
 
-// Has the song's render made now (the driver on the background pool, or
+// Has the song's render made now (the driver on its own thread, or
 // here without one; this thread waiting) and `st` filled: what a command
 // reading the whole song does.
 song_table_build :: proc(sc: ^Song_Clip, st: ^Sound_Table) {
@@ -582,14 +584,17 @@ song_render_build :: proc(sc: ^Song_Clip) {
 }
 
 // Makes the song's render: odawg's stream from the start with the parts'
-// stems, its nodes on the background pool, each chunk landing in order
+// stems, its nodes on the music's lanes, each chunk landing in order
 // (song_take). Whatever the stream leaves (the render rounds the song's
 // length up) lands as silence.
 @(private = "file")
 render_song :: proc(sc: ^Song_Clip) {
 	mu := sc.music
 	song_clip_load(sc)
-	orender.export_song(&sc.song, {stems = true, pool = &mu.work.work_pool}, {data = sc, take = song_take})
+	work.run_lanes(mu.lanes, proc(data: rawptr) {
+		sc := (^Song_Clip)(data)
+		orender.export_song(&sc.song, {stems = true}, {data = sc, take = song_take})
+	}, sc)
 	land_through(sc, sc.render.frames)
 }
 
@@ -795,11 +800,16 @@ song_table_fill_rows :: proc(sc: ^Song_Clip, st: ^Sound_Table, first, last: int)
 	song_clip_load(sc)
 	buf := make([]f32, 2 * (to - from), context.temp_allocator)
 	l, r := buf[:to - from], buf[to - from:]
-	// the driver may be using the music's own view of the pool
-	work: Pool_Work
-	pool_work_init(&work, sc.music.pool)
-	defer pool_work_destroy(&work)
-	orender.export_into(&sc.song, {from = obase.Seconds(f64(from) / MIX_RATE), to = obase.Seconds(f64(to) / MIX_RATE), pool = &work.work_pool}, {l, r})
+	Into :: struct {
+		song: ^osong.Song,
+		opts: orender.Options,
+		mix:  [2][]f32,
+	}
+	into := Into{&sc.song, {from = obase.Seconds(f64(from) / MIX_RATE), to = obase.Seconds(f64(to) / MIX_RATE)}, {l, r}}
+	work.run_lanes(sc.music.lanes, proc(data: rawptr) {
+		into := (^Into)(data)
+		orender.export_into(into.song, into.opts, into.mix)
+	}, &into)
 	for step := lo; step <= hi; {
 		if st.filled[step] != 0 {
 			step += 1
@@ -900,8 +910,20 @@ music_collect :: proc(mu: ^Music) {
 	odevice.bank_collect(&mu.bank, keep[:])
 }
 
-// The driver, on the background pool, or here (returning when every
-// wanted song is made) when there is none.
+// Waits for the driver's thread, if one runs.
+@(private = "file")
+music_join_driver :: proc(mu: ^Music) {
+	sync.mutex_lock(&mu.lock)
+	active := mu.driver_active
+	mu.driver_active = false
+	sync.mutex_unlock(&mu.lock)
+	if active {
+		thread.join(mu.driver)
+		thread.destroy(mu.driver)
+		mu.driver = nil
+	}
+}
+
 @(private = "file")
 music_start :: proc(mu: ^Music) {
 	sync.mutex_lock(&mu.lock)
@@ -910,22 +932,33 @@ music_start :: proc(mu: ^Music) {
 		return
 	}
 	mu.running = true
+	join_prev := mu.driver_active
+	mu.driver_active = false
 	sync.mutex_unlock(&mu.lock)
 	// the last run may still be returning from its procedure
-	pool_join(&mu.driver)
-	pool_spawn(mu.pool, &mu.driver, runtime.heap_allocator())
+	if join_prev {
+		thread.join(mu.driver)
+		thread.destroy(mu.driver)
+		mu.driver = nil
+	}
+	// on one lane, here (returning when every wanted song is made)
+	if mu.lanes <= 1 {
+		music_driver(mu)
+		return
+	}
+	sync.mutex_lock(&mu.lock)
+	mu.driver_active = true
+	sync.mutex_unlock(&mu.lock)
+	// (its temp allocator goes with the thread)
+	mu.driver = thread.create_and_start_with_data(mu, music_driver)
 }
 
-// The pool the media's songs render on (nil: their caller), lent by the
-// host; set while no song renders.
-music_set_pool :: proc(m: ^Media, pool: ^thread.Pool) {
+// How many lanes the media's songs load and render on (1: their caller
+// alone), the host's thread count; set while no song renders.
+music_set_lanes :: proc(m: ^Media, lanes: int) {
 	mu := m.music
-	pool_join(&mu.driver)
-	pool_work_destroy(&mu.work)
-	pool_work_destroy(&mu.load_work)
-	mu.pool = pool
-	pool_work_init(&mu.work, pool)
-	pool_work_init(&mu.load_work, pool)
+	music_join_driver(mu)
+	mu.lanes = max(lanes, 1)
 }
 
 // Whether renders wait for music_drain.
@@ -970,8 +1003,8 @@ next_song :: proc(mu: ^Music) -> (best: ^Song_Clip) {
 // The driver: the wanted song nearest the focus, one at a time, until none
 // is left.
 @(private = "file")
-music_driver :: proc(job: ^Pool_Job) {
-	mu := container_of(job, Music, "driver")
+music_driver :: proc(data: rawptr) {
+	mu := (^Music)(data)
 	for {
 		sync.mutex_lock(&mu.lock)
 		sc := next_song(mu) if !mu.stopping else nil
@@ -982,7 +1015,7 @@ music_driver :: proc(job: ^Pool_Job) {
 		}
 		sc.render.taken = true
 		sync.mutex_unlock(&mu.lock)
-		// scoped: without a pool this is the caller's thread
+		// scoped: on one lane this is the caller's thread
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		render_song(sc)
 	}

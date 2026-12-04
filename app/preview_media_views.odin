@@ -131,7 +131,7 @@ image_view_make :: proc(w: ^Render_Worker, id: u64) -> (v: Image_View) {
 		if !ok do break
 		v.image = img
 		size := [2]u32{u32(img.width), u32(img.height)}
-		v.picture = render.picture_make(w.pictures, size)
+		v.picture = render.picture_make(w.pictures, size, premultiplied = true)
 		if v.picture != {} {
 			pixels := om.media_premultiplied(w.media, name)
 			render.picture_write(w.pictures, v.picture, pixels if pixels != nil else img.pixels, {0, 0, size.x, size.y}, wait = true)
@@ -361,10 +361,11 @@ picture_gestures :: proc(app: ^App_State, s: ^ui.State, id: View_Id, sig: ui.Sig
 // pixels, so a camera easing moves it smoothly.
 @(private)
 Picture_Box :: struct {
-	r:       ^render.Renderer,
-	picture: render.Picture,
-	flags:   vg.Image_Flags,
-	lo, hi:  [2]f32,
+	r:        ^render.Renderer,
+	picture:  render.Picture,
+	flags:    vg.Image_Flags,
+	lo, hi:   [2]f32,
+	sampling: vg.Image_Sampling,
 }
 
 @(private)
@@ -378,10 +379,10 @@ picture_box :: proc(s: ^ui.State, p: Picture_Box, flags: ui.Box_Flags, key: stri
 @(private = "file")
 picture_draw :: proc(s: ^ui.State, box: ^ui.Box, c: ^vg.Canvas) {
 	d := (^Picture_Box)(box.custom_data)
-	id := render.image_borrow(d.r, c, d.picture, d.flags)
+	id := render.image_borrow(d.r, d.picture, d.flags)
 	at, size := box.parent.rect.min + d.lo, d.hi - d.lo
 	ui.box_path(&s.path, at.x, at.y, size.x, size.y, {})
-	vg.fill_path(c, &s.path, vg.paint_image(id, at.x, at.y, size.x, size.y, 0, box.opacity))
+	vg.fill_path(c, &s.path, vg.paint_image(id, at.x, at.y, size.x, size.y, 0, box.opacity, sampling = d.sampling))
 }
 
 // ---- the image view --------------------------------------------------------------------
@@ -439,7 +440,7 @@ bitmap_view :: proc(app: ^App_State, s: ^ui.State, id: View_Id, file_id: u64, ke
 	}
 	// (on whole pixels, as its border is)
 	whole_lo, whole_hi := [2]f32{math.floor(lo.x), math.floor(lo.y)}, [2]f32{math.floor(hi.x), math.floor(hi.y)}
-	picture_box(s, {pv.renderer, file.picture, {.Nearest, .Premultiplied}, whole_lo, whole_hi}, {.Draw_Border, .Draw_Drop_Shadow}, fmt.tprintf("###bmp_image_%s", key))
+	picture_box(s, {r = pv.renderer, picture = file.picture, flags = {.Premultiplied}, lo = whole_lo, hi = whole_hi, sampling = .Nearest}, {.Draw_Border, .Draw_Drop_Shadow}, fmt.tprintf("###bmp_image_%s", key))
 	return sig
 }
 

@@ -219,7 +219,7 @@ video { width = 1920, height = 1080, fps = 60, duration = score.duration,
   lists its notes.
 - The mix and the preview stream a song from odawg's engine. When something needs all of it
   (a lane's waveform, the tables `audio_energy` and `audio_spectrum` read, `inspect`'s song
-  checks, `audio parts`), it is rendered once on the background pool and that render is kept; `audio_onsets("score")` and `hits` are its
+  checks, `audio parts`), it is rendered once on a thread of its own and that render is kept; `audio_onsets("score")` and `hits` are its
   notes, exact. A `frame`, `strip` or `onion` makes only the stretch its frames read. In the
   preview a song's lane opens to its parts, a part to its notes (a piano roll, a row per drum
   pad), each drawn where it plays; a bus opens to a row per sound; a song's track also opens to
@@ -881,7 +881,7 @@ Where lines come from and what it costs:
   each other voice about 4-8 MB when first used), into `$OTTIS_DATA` or `ottis/` in the user
   data folder (`~/.local/share` or `$XDG_DATA_HOME` on Linux, `~/Library/Application Support`
   on macOS, `%LOCALAPPDATA%` on Windows), with progress on stderr; then the lines a load is missing are
-  synthesized together on the background pool (about a quarter of their length). The engine takes about 1.4 GB while it
+  synthesized together on every thread. The engine takes about 1.4 GB while it
   works and is freed when the script has loaded.
 - Every synthesized line is kept by content in `onimite/say/` in the same user data folder
   (`~/.local/share/onimite/say/` on Linux; its key: the

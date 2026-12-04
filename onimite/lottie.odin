@@ -272,6 +272,8 @@ lottie_renderer_of :: proc(r: ^Renderer, doc: ^vglottie.Document) -> ^vglottie.R
 	append(&r.lottie_docs, doc)
 	append(&r.lottie_renderers, vglottie.Renderer{})
 	lr := &r.lottie_renderers[len(r.lottie_renderers) - 1]
-	vglottie.renderer_bind(lr, &r.canvas, doc)
+	vgr_lock(r)
+	vglottie.renderer_bind(lr, vgr_of(r), doc)
+	vgr_unlock(r)
 	return lr
 }

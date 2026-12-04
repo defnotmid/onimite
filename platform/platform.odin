@@ -281,7 +281,7 @@ idle_wait :: proc(p: ^Platform, milliseconds: u32 = 250) {
 		return
 	}
 	buf: [64]win.Event
-	got := win.wait(buf[:], i32(milliseconds))
+	got := win.wait(buf[:], tm.Duration(milliseconds) * tm.Millisecond)
 	append(&p.waited, ..got)
 }
 

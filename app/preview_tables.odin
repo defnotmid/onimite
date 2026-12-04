@@ -11,11 +11,12 @@ import "core:simd"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
-import "core:thread"
+import "core:sync"
 import om "../onimite"
 import odevice "deps:odawg/device"
 import orender "deps:odawg/render"
 import osong "deps:odawg/song"
+import work "deps:oplat/work"
 import script "../script"
 
 // What the render worker derives from a load for the preview's panels,
@@ -1149,8 +1150,8 @@ media_table_build :: proc(t: ^Media_Table, m: ^om.Media) {
 }
 
 // Fills up to `count` more image thumbnails, decoding their images (on
-// first use) as tasks on `pool`; true when all are filled.
-media_table_thumbs :: proc(t: ^Media_Table, m: ^om.Media, count: int, pool: ^thread.Pool = nil) -> (done: bool) {
+// first use) on `lanes` lanes; true when all are filled.
+media_table_thumbs :: proc(t: ^Media_Table, m: ^om.Media, count: int, lanes := 1) -> (done: bool) {
 	Thumb_Job :: struct {
 		t:   ^Media_Table,
 		m:   ^om.Media,
@@ -1161,15 +1162,31 @@ media_table_thumbs :: proc(t: ^Media_Table, m: ^om.Media, count: int, pool: ^thr
 		append(&jobs, Thumb_Job{t, m, t.rows[t.thumbs_ready]})
 		t.thumbs_ready += 1
 	}
-	// Each row fills its own reserved pixels.
-	om.pool_run(pool, jobs[:], proc(task: thread.Task) {
-		j := (^Thumb_Job)(task.data)
-		img, ok := om.media_image(j.m, text_of(j.t.text[:], j.row.name))
-		tw, th := int(j.row.thumb_size.x), int(j.row.thumb_size.y)
-		if ok && tw * th > 0 {
-			thumb_filter(j.t.pixels[j.row.thumb:][:tw * th * 4], tw, th, img.pixels, img.width, img.height)
+	// Images differ in size: the lanes claim one row at a time.
+	Thumb_Jobs :: struct {
+		rows: []Thumb_Job,
+		next: int,
+	}
+	thumb_lane :: proc(data: rawptr) {
+		jobs := (^Thumb_Jobs)(data)
+		// each image decodes alone on its lane
+		work.lane_alone()
+		for !work.stopped() {
+			i := sync.atomic_add(&jobs.next, 1)
+			if i >= len(jobs.rows) {
+				break
+			}
+			j := jobs.rows[i]
+			img, ok := om.media_image(j.m, text_of(j.t.text[:], j.row.name))
+			tw, th := int(j.row.thumb_size.x), int(j.row.thumb_size.y)
+			if ok && tw * th > 0 {
+				thumb_filter(j.t.pixels[j.row.thumb:][:tw * th * 4], tw, th, img.pixels, img.width, img.height)
+			}
 		}
-	}, context.allocator)
+	}
+	// Each row fills its own reserved pixels.
+	batch := Thumb_Jobs{rows = jobs[:]}
+	work.run_lanes(clamp(lanes, 1, max(len(jobs), 1)), thumb_lane, &batch)
 	return t.thumbs_ready >= len(t.rows) || t.rows[t.thumbs_ready].kind != .Image
 }
 

@@ -468,9 +468,9 @@ contact_sheet :: proc(app: ^App_State, out: string, pixels: []u8, cw, ch: u32, l
 	vg.text_layout_init(&layout)
 	defer vg.text_layout_destroy(&layout)
 	size := int(cw * ch * 4)
-	images := make([]vg.Image_Id, n, context.temp_allocator)
+	images := make([]vg.Image, n, context.temp_allocator)
 	for i in 0 ..< n {
-		images[i], _ = vg.create_image(&sheet, vg.image_source_rgba(pixels[i * size:][:size], cw, ch), {.Premultiplied})
+		images[i], _ = vg.renderer_make_image(&vgr, vg.image_source_rgba(pixels[i * size:][:size], cw, ch), {.Premultiplied})
 		col, row := u32(i) % cols, u32(i) / cols
 		x := f32(gap + col * (cw + gap))
 		y := f32(gap + row * (ch + label_h + gap))
@@ -483,7 +483,7 @@ contact_sheet :: proc(app: ^App_State, out: string, pixels: []u8, cw, ch: u32, l
 	}
 	_ = vg.renderer_flush(&vgr, &sheet)
 	for img in images {
-		vg.delete_image(&sheet, img)
+		vg.image_destroy(&vgr, img)
 	}
 	ensure_parent(out)
 	if !write_png(out, sw.pixels, sheet_w, sheet_h) {
@@ -931,7 +931,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 	defer enc.destroy(&e)
 	if as_png {
 		make_dir(app, out) or_return
-	} else if enc.open(&e, out, int(r.width), int(r.height), fps, {codec = codec, qp = qp, software = .Native in regs.flags, audio = has_audio(r.video), transparent = transparent, gop = fps if draft else 0, ultrafast = draft, slices = regs.slices, pool = app.pool, chapters = render_chapters(&r.timeline, fps, start, end)}) != nil {
+	} else if enc.open(&e, out, int(r.width), int(r.height), fps, {codec = codec, qp = qp, software = .Native in regs.flags, audio = has_audio(r.video), transparent = transparent, gop = fps if draft else 0, ultrafast = draft, slices = regs.slices, lanes = app.threads, chapters = render_chapters(&r.timeline, fps, start, end)}) != nil {
 		return {}, fail(app, {code = .Encoder, encoder = e.failure})
 	}
 	if !as_png && e.audio {
@@ -952,13 +952,19 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		finding_add(&findings, nil, LOAD_FRAME, d)
 	}
 
-	// Frames are built by builders on the pool (builders.odin) and taken in
-	// order here, where one vg.Renderer plays them all: on the GPU
-	// (converted to NV12 there and read back pipelined, or read back as RGBA
-	// for PNGs and transparent video), or on one software backend whose
-	// bands run on the pool (converted to I420 here, with alpha for
-	// transparent video). PNGs are written by pool tasks either way.
-	pool := app.pool
+	// Frames are built by builders on threads of their own (builders.odin)
+	// and taken in order here, where one vg.Renderer plays them all: on the
+	// GPU (converted to NV12 there and read back pipelined, or read back as
+	// RGBA for PNGs and transparent video), or on one software backend whose
+	// bands run on the render's lanes (converted to I420 here, with alpha
+	// for transparent video). PNGs are written on threads of their own
+	// either way.
+	//
+	// The lanes play each frame (om.play_frame_on); this thread is no lane,
+	// so whatever else it calls runs alone. The GPU draws on this thread.
+	team: om.Lane_Team
+	om.lane_team_start(&team, app.threads if r.is_software else 1)
+	defer om.lane_team_stop(&team)
 	run := Build_Run {
 		script_path  = app.script.path,
 		script_args  = app.script.args,
@@ -970,18 +976,12 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		software     = r.is_software,
 		gpu3d        = r.gpu3d,
 	}
-	// The CPU's drawing side: the backend, its bands on the pool and what
-	// draws shaders and 3D, made before any builder records for it.
+	// The CPU's drawing side: the backend, its bands on the lanes, made
+	// before any builder records for it.
 	sw: vg.Software_Backend
-	work: om.Pool_Work
-	cpu: om.Cpu_Drawing
 	backend: vg.Backend
 	if r.is_software {
 		vg.software_backend_init(&sw)
-		om.pool_work_init(&work, pool)
-		sw.pool = &work.work_pool if pool != nil else nil
-		cpu.pool = pool
-		run.cpu = &cpu
 		backend = vg.software_backend(&sw)
 	} else {
 		// (Frames the encoder converts go into its recorders, which it
@@ -989,8 +989,6 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		backend = vgg.backend(&app.gpu)
 	}
 	defer if r.is_software {
-		om.pool_work_destroy(&work)
-		om.cpu_drawing_destroy(&cpu)
 		vg.software_backend_destroy(&sw)
 	}
 	// What draws every builder's frames, on this thread; destroyed after
@@ -998,11 +996,17 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 	vgr: vg.Renderer
 	vg.renderer_init(&vgr, backend)
 	defer vg.renderer_destroy(&vgr)
+	hub: om.Image_Hub
+	om.image_hub_init(&hub, &vgr)
+	defer om.image_hub_destroy(&hub)
+	enc.video_decoders_bind(&app.video, &vgr, !r.is_software)
+	defer enc.video_decoders_unbind(&app.video, &vgr)
 	run.renderer = &vgr
+	run.hub = &hub
 	// No frame is in flight yet: pins left by an earlier render go.
 	om.media_evict(&app.media)
 	builders: Builder_Set
-	builder_set_init(&builders, &run, pool, start, end, om.frame_has_feedback(r, start))
+	builder_set_init(&builders, &run, app.threads, start, end, om.frame_has_feedback(r, start))
 	defer builder_set_destroy(&builders)
 
 	player: om.Frame_Player
@@ -1013,14 +1017,14 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 	defer if blur_gpu.color != 0 {
 		om.frame_blur_gpu_destroy(&app.gpu3d, &blur_gpu)
 	}
-	om.frame_player_init(&player, &vgr, &app.media)
+	om.frame_player_init(&player, &vgr, &app.media, &hub)
 	if !r.is_software {
 		player.gpu3d = &app.gpu3d
 		if om.motion_blur_used(r.video, r.ctx.timeline) {
 			player.blur_gpu, player.blur_size = &blur_gpu, {r.width, r.height}
 		}
 	} else if om.motion_blur_used(r.video, r.ctx.timeline) {
-		player.software, player.blur, player.blur_pool = &sw, &blur, pool
+		player.software, player.blur = &sw, &blur
 	}
 	png_jobs: []Png_Job
 	if as_png {
@@ -1060,9 +1064,12 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		}
 		switch {
 		case as_png:
-			om.play_frame(&player, &done.record)
+			if err := om.play_frame_on(&team, &player, &done.record); err != nil {
+				failed = {code = .Draw, n = f, gpu = err}
+				break
+			}
 			j := &png_jobs[(f - start) % len(png_jobs)]
-			om.pool_join(&j.job)
+			png_job_join(j)
 			if j.failed {
 				failed = {code = .Write, path = strings.clone(j.path, fa)}
 				break
@@ -1072,7 +1079,7 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 				failed = {code = .Read_Back, n = f, gpu = err}
 				break
 			}
-			png_job_start(j, shot.pixels, shot.width, shot.height, fmt.aprintf("%s/%06d.png", out, f), pool)
+			png_job_start(j, shot.pixels, shot.width, shot.height, fmt.aprintf("%s/%06d.png", out, f), app.threads > 1)
 		case gpu_yuv:
 			// The encoder reads the converted frames where they are
 			// mapped; a slot frees once it is done with one.
@@ -1083,7 +1090,10 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 			// The frame, its motion blur and its conversion are one submit.
 			texture, recorder := enc.gpu_nv12_begin(&yuv)
 			target := vgg.Output{texture = texture, format = .RGBA8_Unorm, width = r.width, height = r.height, recorder = recorder}
-			om.play_frame(&player, &done.record, vgg.output(&target))
+			if err := om.play_frame_on(&team, &player, &done.record, vgg.output(&target)); err != nil {
+				failed = {code = .Draw, n = f, gpu = err}
+				break
+			}
 			err := enc.gpu_nv12_submit(&yuv, f)
 			if err == nil {
 				err = enc.gpu_nv12_feed(&yuv, &e, wait = false)
@@ -1094,7 +1104,10 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		case:
 			// On the CPU, transparent, or a GPU with no compute pass:
 			// converted here.
-			om.play_frame(&player, &done.record)
+			if err := om.play_frame_on(&team, &player, &done.record); err != nil {
+				failed = {code = .Draw, n = f, gpu = err}
+				break
+			}
 			pixels := sw.pixels
 			if !r.is_software {
 				shot, err := vg.renderer_screenshot(&vgr, context.temp_allocator)
@@ -1121,14 +1134,11 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		}
 		om.frame_record_clear_diagnostics(&done.record)
 		// Frames up to `f` are played (GPU) or drawn (CPU): images used
-		// only by them may go, their keyed textures with them.
+		// only by them may go, their shared device images with them.
 		clear(&evicted)
 		om.media_evict(&app.media, f + 1, &evicted)
-		for key in evicted {
-			vg.renderer_release(&vgr, key)
-		}
+		om.image_hub_evict(&hub, evicted[:])
 		free_all(context.temp_allocator)
-		om.pool_drain_done(pool)
 		if failed.code != .None {
 			break
 		}
@@ -1144,12 +1154,11 @@ video_render_to :: proc(app: ^App_State, regs: Command_Regs, fa: mem.Allocator) 
 		}
 	}
 	for &j in png_jobs {
-		om.pool_join(&j.job)
+		png_job_join(&j)
 		if j.failed && failed.code == .None {
 			failed = {code = .Write, path = strings.clone(j.path, fa)}
 		}
 	}
-	om.pool_drain_done(pool)
 	if !as_png && enc.close(&e) != nil {
 		fmt.eprint("\r\x1b[K")
 		return {}, fail(app, {code = .Encoder, encoder = e.failure})

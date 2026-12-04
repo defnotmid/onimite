@@ -8,7 +8,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import obase "deps:odawg/base"
 import odevice "deps:odawg/device"
@@ -94,18 +93,8 @@ test_mix_stream_is_render :: proc(t: ^testing.T) {
 	mx: Mix
 	mix_init(&mx, placed, opts)
 	defer mix_destroy(&mx)
-	// the render's nodes on a pool of three: the stream's samples on any pool
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 3)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_finish(&pool)
-		thread.pool_destroy(&pool)
-	}
-	work: Pool_Work
-	pool_work_init(&work, &pool)
-	defer pool_work_destroy(&work)
-	whole, stats := mix_render(&mx, 0, n, &work.work_pool)
+	// the render's nodes on three lanes: the stream's samples at any lane count
+	whole, stats := mix_render(&mx, 0, n, 3)
 	defer delete(whole)
 	testing.expect(t, stats.max_reduction_db < -1, "the limiter works")
 	st: Mix_Stream
@@ -248,12 +237,11 @@ write_test_wav :: proc(path: string, frames: int) {
 	_ = os.write_entire_file(path, data)
 }
 
-// A song's sample files decode on the music's pool: what it plays is the same
-// as decoded one at a time, file for file, with a render running beside the
-// load on its own Pool_Work.
+// A song's sample files decode on the music's lanes: what it plays is the
+// same as decoded one at a time, file for file.
 @(test)
-test_song_load_on_the_pool_is_the_same_song :: proc(t: ^testing.T) {
-	dir, derr := os.make_directory_temp("", "onimite_song_pool", context.temp_allocator)
+test_song_load_on_lanes_is_the_same_song :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "onimite_song_lanes", context.temp_allocator)
 	testing.expect(t, derr == nil)
 	defer os.remove_all(dir)
 	for name, i in ([]string{"a.wav", "b.wav", "c.wav", "d.wav", "e.wav", "f.wav"}) {
@@ -263,12 +251,12 @@ test_song_load_on_the_pool_is_the_same_song :: proc(t: ^testing.T) {
 	v, err := json.parse_string(`{ name: "s", bpm: 120, sets: { kit: { pads: { a: "a.wav", b: "b.wav", c: "c.wav", d: "d.wav", e: "e.wav", f: "f.wav" } } }, sections: [ { name: "a", duration: "2m" } ],
 		parts: { drums: { instrument: { name: "Sampler", set: "kit" }, play: [ { range: "a", steps: { a: "x...............", b: "..x.............", c: "....x...........", d: "......x.........", e: "........x.......", f: "..........x....." } } ] } } }`, .JSON5, true, context.temp_allocator)
 	testing.expect(t, err == nil)
-	render :: proc(t: ^testing.T, dir: string, v: json.Value, pool: ^thread.Pool) -> []i16 {
+	render :: proc(t: ^testing.T, dir: string, v: json.Value, lanes: int) -> []i16 {
 		m: Media
 		media_init(&m)
 		defer media_destroy(&m)
 		m.dir = strings.clone(dir)
-		music_set_pool(&m, pool)
+		music_set_lanes(&m, lanes)
 		sc, _ := media_song_put(&m, "s", v, value_key(v))
 		testing.expect(t, sc.ok)
 		song_render_build(sc)
@@ -280,24 +268,16 @@ test_song_load_on_the_pool_is_the_same_song :: proc(t: ^testing.T) {
 			testing.expect(t, st.frames > 0)
 		}
 		testing.expect_value(t, len(m.music.bank.samples), 6)
-		music_set_pool(&m, nil)
 		return out
 	}
-	serial := render(t, dir, v, nil)
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_finish(&pool)
-		thread.pool_destroy(&pool)
-	}
-	pooled := render(t, dir, v, &pool)
-	testing.expect_value(t, len(pooled), len(serial))
-	same := len(pooled) == len(serial)
+	serial := render(t, dir, v, 1)
+	laned := render(t, dir, v, 4)
+	testing.expect_value(t, len(laned), len(serial))
+	same := len(laned) == len(serial)
 	loud := false
-	for i in 0 ..< min(len(pooled), len(serial)) {
-		same &&= pooled[i] == serial[i]
-		loud ||= pooled[i] != 0
+	for i in 0 ..< min(len(laned), len(serial)) {
+		same &&= laned[i] == serial[i]
+		loud ||= laned[i] != 0
 	}
 	testing.expect(t, same)
 	testing.expect(t, loud)
@@ -444,7 +424,7 @@ test_load_retires_songs_it_no_longer_names :: proc(t: ^testing.T) {
 
 // A loaded song plays from a view of its own: the video's bank growing
 // under it (another song's sets declared and loaded, as a reload does while
-// a render runs on the background pool) moves nothing it reads, and it
+// a render runs on the driver's thread) moves nothing it reads, and it
 // sounds the same after. Before, every song read the video's bank itself.
 @(test)
 test_song_plays_its_own_view :: proc(t: ^testing.T) {
