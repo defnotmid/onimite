@@ -1,0 +1,10 @@
+Copyright (c) 2026 Bob Klosinski (defnotmid). All rights reserved.
+
+onimite is proprietary software. Prebuilt binaries, extensions, and the
+accompanying agent skill/plugin files published in this repository are
+provided for end-user installation and use with onimite. You may not
+redistribute, sublicense, sell, or reverse-engineer the software except
+as permitted by applicable law or separate written permission.
+
+Third-party components included in onimite binaries are subject to their
+respective licenses; see THIRD_PARTY_NOTICES.md and LICENSES/.
