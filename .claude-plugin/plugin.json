@@ -1,11 +1,18 @@
 {
   "name": "onimite",
   "description": "Create, animate, review and render videos in code with onimite (Lua scripts, GPU vector drawing, H.264/H.265 MP4 with audio).",
-  "author": { "name": "defnotmid" },
+  "author": {
+    "name": "defnotmid"
+  },
   "homepage": "https://defnotmid.com/onimite",
   "license": "Proprietary",
   "skills": "./skills/",
   "mcpServers": {
-    "onimite": { "command": "onimite", "args": ["mcp"] }
+    "onimite": {
+      "command": "onimite",
+      "args": [
+        "mcp"
+      ]
+    }
   }
 }
